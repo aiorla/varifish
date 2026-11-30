@@ -1,5 +1,6 @@
 //! The efficiently updatable neural networks that evaluate positions: chess's,
-//! as Stockfish's, and Atomic's, as Atomic-Stockfish's.
+//! as Stockfish's, which Atomic's share with a hash of their own, and those
+//! of Three-check, Crazyhouse and Antichess.
 
 pub mod accumulator;
 pub mod antichess;
@@ -30,9 +31,8 @@ pub trait Accumulators<V: Variant>: Sized + Send + 'static {
     /// A stack holding only the root.
     fn new() -> LargePageBox<Self>;
 
-    /// Empties the stack to the root, whose accumulations are computed anew,
-    /// for `network`, the network the search evaluates with, if loaded.
-    fn reset(&mut self, network: Option<&V::Network>);
+    /// Empties the stack to the root, whose accumulations are computed anew.
+    fn reset(&mut self);
 
     /// Adds the state of the position after a move from `pos`.
     fn push(&mut self, pos: &Position<V>) -> &mut Self::Dirties;
@@ -42,12 +42,10 @@ pub trait Accumulators<V: Variant>: Sized + Send + 'static {
 
 /// A search thread's caches of the accumulations of the boards last
 /// refreshed with each king square.
-pub trait Caches: Sized + Send + 'static {
-    type Network;
-
+pub trait Caches<N>: Sized + Send + 'static {
     /// The caches of `network`, or caches to clear once one is loaded.
-    fn new(network: Option<&Self::Network>) -> LargePageBox<Self>;
+    fn new(network: Option<&N>) -> LargePageBox<Self>;
 
     /// Empties the caches, for `network`.
-    fn clear(&mut self, network: &Self::Network);
+    fn clear(&mut self, network: &N);
 }

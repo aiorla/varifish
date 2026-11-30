@@ -2,7 +2,10 @@
 //! of the feature transformer's weights over the active features of each
 //! perspective, each brought up to date from another rather than summed
 //! anew, and the caches of piece-square sums by king square that full
-//! refreshes start from.
+//! refreshes start from. Chess, Three-check, Crazyhouse and Atomic share
+//! them: what a move changes comes from its `MoveRecord`, whose Atomic one
+//! adds the pieces a capture explodes, and Atomic's refreshes keep the pawn
+//! pairs' sums in caches of their own.
 //!
 //! A translation into Rust, modified for varifish in 2026, of Stockfish's
 //! `nnue/nnue_accumulator.h` and `.cpp`: Stockfish, a UCI chess playing
@@ -41,21 +44,219 @@ use crate::memory::LargePageBox;
 use crate::position::Position;
 use crate::types::*;
 
-type PsqIndexList = k32h3::IndexList;
+pub(super) type PsqIndexList = k32h3::IndexList;
 /// Threat and pawn pair indices, which share the threat weights' rows.
-type ThreatIndexList = full_threats::IndexList;
+pub(super) type ThreatIndexList = full_threats::IndexList;
 
 pub(super) const DIMENSIONS: usize = OUTPUT_DIMENSIONS;
 
+/// What a state of the stack records of the move to its position, which
+/// the move fills in through the dirties that `push` returns: chess's moves
+/// record `Dirties`, Atomic's more.
+pub trait MoveRecord: Send + 'static {
+    /// What the move fills in
+    type Dirties;
+    /// The threat and pawn-pair features a move removes or adds, as many as
+    /// one move changes
+    type ChangedThreats: ChangedThreats;
+
+    /// The record of the root, which no move reached.
+    fn reset(&mut self);
+
+    /// Readies the record for a move from `pos`.
+    fn push<V: crate::variant::Variant>(&mut self, pos: &Position<V>) -> &mut Self::Dirties;
+
+    /// The piece that moved, the one captured and the one castling or a
+    /// promotion added
+    fn dirty_piece(&self) -> &DirtyPiece;
+
+    /// Whether the move changes what every feature of `perspective`
+    /// depends on: the square of its king, or the block of its features,
+    /// from `block_before` to `block_after`.
+    fn requires_refresh(&self, perspective: Color, block_before: usize, block_after: usize)
+    -> bool;
+
+    /// The piece-square features the move removes and adds, for a
+    /// perspective whose king is on `ksq`.
+    fn append_changed_psq_indices<V: crate::variant::Variant>(
+        &self,
+        perspective: Color,
+        ksq: Square,
+        removed: &mut PsqIndexList,
+        added: &mut PsqIndexList,
+    );
+
+    /// The threat and pawn-pair features the move removes and adds, for a
+    /// perspective whose king is on `ksq`, their rows of `prefetch_stride`
+    /// weights from `prefetch_base` prefetched.
+    #[allow(clippy::too_many_arguments)]
+    fn append_changed_threat_indices(
+        &self,
+        perspective: Color,
+        ksq: Square,
+        removed: &mut Self::ChangedThreats,
+        added: &mut Self::ChangedThreats,
+        prefetch_base: *const i8,
+        prefetch_stride: usize,
+    );
+
+    /// `append_changed_threat_indices` for both perspectives at once.
+    #[allow(clippy::too_many_arguments)]
+    fn append_changed_threat_indices_both(
+        &self,
+        white_ksq: Square,
+        black_ksq: Square,
+        removed: &mut [Self::ChangedThreats; COLOR_NB],
+        added: &mut [Self::ChangedThreats; COLOR_NB],
+        prefetch_base: *const i8,
+        prefetch_stride: usize,
+    );
+}
+
+/// A list of the threat and pawn-pair features a move changes.
+pub trait ChangedThreats: Copy {
+    fn new() -> Self;
+    fn as_slice(&self) -> &[u16];
+}
+
+impl<const N: usize> ChangedThreats for crate::misc::ValueList<u16, N> {
+    #[inline(always)]
+    fn new() -> Self {
+        crate::misc::ValueList::new()
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u16] {
+        crate::misc::ValueList::as_slice(self)
+    }
+}
+
+/// Chess's moves, Three-check's and Crazyhouse's record the threats and
+/// pawn pairs they change.
+impl MoveRecord for Dirties {
+    type Dirties = Dirties;
+    type ChangedThreats = ThreatIndexList;
+
+    #[inline(always)]
+    fn reset(&mut self) {
+        self.dirty_piece = DirtyPiece::default();
+        self.dirty_threats.clear();
+        self.dirty_pawn_pairs = DirtyPawnPairs::default();
+    }
+
+    #[inline(always)]
+    fn push<V: crate::variant::Variant>(&mut self, _pos: &Position<V>) -> &mut Dirties {
+        self.dirty_threats.clear();
+        self
+    }
+
+    #[inline(always)]
+    fn dirty_piece(&self) -> &DirtyPiece {
+        &self.dirty_piece
+    }
+
+    #[inline(always)]
+    fn requires_refresh(
+        &self,
+        perspective: Color,
+        block_before: usize,
+        block_after: usize,
+    ) -> bool {
+        // Threat feature set refreshes require a king move across the
+        // center, i.e., a subset of halfka refreshes
+        k32h3::requires_refresh(&self.dirty_piece, perspective, block_before, block_after)
+    }
+
+    #[inline(always)]
+    fn append_changed_psq_indices<V: crate::variant::Variant>(
+        &self,
+        perspective: Color,
+        ksq: Square,
+        removed: &mut PsqIndexList,
+        added: &mut PsqIndexList,
+    ) {
+        k32h3::append_changed_indices::<V>(perspective, ksq, &self.dirty_piece, removed, added);
+    }
+
+    #[inline(always)]
+    fn append_changed_threat_indices(
+        &self,
+        perspective: Color,
+        ksq: Square,
+        removed: &mut ThreatIndexList,
+        added: &mut ThreatIndexList,
+        prefetch_base: *const i8,
+        prefetch_stride: usize,
+    ) {
+        full_threats::append_changed_indices(
+            perspective,
+            ksq,
+            &self.dirty_threats,
+            removed,
+            added,
+            prefetch_base,
+            prefetch_stride,
+        );
+        pp_3wide::append_changed_indices(
+            perspective,
+            ksq,
+            &self.dirty_pawn_pairs,
+            removed,
+            added,
+            prefetch_base,
+            prefetch_stride,
+        );
+    }
+
+    #[inline(always)]
+    fn append_changed_threat_indices_both(
+        &self,
+        white_ksq: Square,
+        black_ksq: Square,
+        removed: &mut [ThreatIndexList; COLOR_NB],
+        added: &mut [ThreatIndexList; COLOR_NB],
+        prefetch_base: *const i8,
+        prefetch_stride: usize,
+    ) {
+        let [white_removed, black_removed] = removed;
+        let [white_added, black_added] = added;
+        full_threats::append_changed_indices_both(
+            white_ksq,
+            black_ksq,
+            &self.dirty_threats,
+            white_removed,
+            white_added,
+            black_removed,
+            black_added,
+            prefetch_base,
+            prefetch_stride,
+        );
+        pp_3wide::append_changed_indices_both(
+            white_ksq,
+            black_ksq,
+            &self.dirty_pawn_pairs,
+            white_removed,
+            white_added,
+            black_removed,
+            black_added,
+            prefetch_base,
+            prefetch_stride,
+        );
+    }
+}
+
 /// The result of the affine transformation of a position's input features
-/// for both perspectives, which of them are up to date, what the move to the
-/// position changed, and the state of the piece-square blocks before it.
+/// for both perspectives, which of them are up to date, the state of the
+/// piece-square blocks before the move to the position, and what the move
+/// changed. The block state comes before the record, whose threat lists run
+/// to kilobytes, so that an update reads it with the record's first line
+/// (after them, Atomic's bench missed the first-level cache 0.4% more).
 #[repr(C, align(64))]
-pub struct AccumulatorState {
+pub struct AccumulatorState<R: MoveRecord = Dirties> {
     pub accumulation: [[i16; L1]; COLOR_NB],
     pub computed: [bool; COLOR_NB],
-    pub dirties: Dirties,
     pub block_before: k32h3::BlockState,
+    pub record: R,
 }
 
 /// AccumulatorCaches provides per-thread accumulator caches, where each
@@ -64,10 +265,16 @@ pub struct AccumulatorState {
 /// more efficiently update the accumulator, instead of rebuilding it from
 /// scratch. This idea was first described by Luecx (author of Koivisto) and
 /// is commonly referred to as "Finny Tables".
+///
+/// For each perspective and half of the board its king is on, which orients
+/// the pawn pairs, Atomic's refreshes also keep the pairs' sums of the pawns
+/// last refreshed there, which a refresh brings up to date with the pairs of
+/// the pawns that differ.
 pub struct AccumulatorCaches {
     /// The entries by the perspective's piece-square block, then by king
     /// square
     entries: [[[Entry; COLOR_NB]; SQUARE_NB]; K32H3::NUM_BLOCKS],
+    pairs: [[PairEntry; 2]; COLOR_NB],
 }
 
 #[repr(C, align(64))]
@@ -87,8 +294,31 @@ impl Entry {
     }
 }
 
+/// The sums of the pawn pairs' rows over the pairs of the pawns it holds of
+/// each color: no biases, which the piece-square entries hold.
+#[repr(C, align(64))]
+struct PairEntry {
+    accumulation: [i16; L1],
+    pawns: [Bitboard; COLOR_NB],
+}
+
+impl PairEntry {
+    /// An entry of a board without pawns, which make no pairs.
+    fn clear(&mut self) {
+        self.accumulation = [0; L1];
+        self.pawns = [Bitboard(0); COLOR_NB];
+    }
+}
+
+/// The half of the board, files a to d or e to h, that a king on `ksq` is
+/// on, which orients its side's pawn pairs as ORIENT_TBL does.
+#[inline(always)]
+fn king_half(ksq: Square) -> usize {
+    usize::from(ksq.0 & 0b100 != 0)
+}
+
 impl AccumulatorCaches {
-    pub fn new(network: &Network) -> LargePageBox<AccumulatorCaches> {
+    pub fn new<const H: u32>(network: &Network<H>) -> LargePageBox<AccumulatorCaches> {
         let mut caches = AccumulatorCaches::empty();
         caches.clear(network);
         caches
@@ -100,7 +330,7 @@ impl AccumulatorCaches {
         unsafe { LargePageBox::<AccumulatorCaches>::zeroed() }
     }
 
-    pub fn clear(&mut self, network: &Network) {
+    pub fn clear<const H: u32>(&mut self, network: &Network<H>) {
         self.clear_with_biases(&network.feature_transformer.biases.0);
     }
 
@@ -111,42 +341,45 @@ impl AccumulatorCaches {
                 entry.clear(biases);
             }
         }
+        for entry in self.pairs.as_flattened_mut() {
+            entry.clear();
+        }
     }
 }
 
 /// The states of the positions along the line being searched, the root
 /// first.
-pub struct AccumulatorStack {
-    accumulators: [AccumulatorState; AccumulatorStack::MAX_SIZE],
+pub struct AccumulatorStack<R: MoveRecord = Dirties> {
+    accumulators: [AccumulatorState<R>; MAX_STACK_SIZE],
     size: usize,
 }
 
-impl AccumulatorStack {
-    pub const MAX_SIZE: usize = MAX_PLY as usize + 1;
+const MAX_STACK_SIZE: usize = MAX_PLY as usize + 1;
+
+impl<R: MoveRecord> AccumulatorStack<R> {
+    pub const MAX_SIZE: usize = MAX_STACK_SIZE;
 
     /// A stack holding only the root.
-    pub fn new() -> LargePageBox<AccumulatorStack> {
+    pub fn new() -> LargePageBox<AccumulatorStack<R>> {
         // SAFETY: zero bytes make a stack, which reset() then empties.
-        let mut stack = unsafe { LargePageBox::<AccumulatorStack>::zeroed() };
+        let mut stack = unsafe { LargePageBox::<AccumulatorStack<R>>::zeroed() };
         stack.reset();
         stack
     }
 
     #[inline(always)]
-    pub fn latest(&self) -> &AccumulatorState {
+    pub fn latest(&self) -> &AccumulatorState<R> {
         &self.accumulators[self.size - 1]
     }
 
     #[inline(always)]
-    fn mut_latest(&mut self) -> &mut AccumulatorState {
+    fn mut_latest(&mut self) -> &mut AccumulatorState<R> {
         &mut self.accumulators[self.size - 1]
     }
 
     pub fn reset(&mut self) {
         let root = &mut self.accumulators[0];
-        root.dirties.dirty_piece = DirtyPiece::default();
-        root.dirties.dirty_threats.clear();
-        root.dirties.dirty_pawn_pairs = DirtyPawnPairs::default();
+        root.record.reset();
         root.computed = [false; COLOR_NB];
         self.size = 1;
     }
@@ -154,14 +387,13 @@ impl AccumulatorStack {
     /// Adds the state of the position after a move from `pos`, whose
     /// changes the move records in the dirties returned.
     #[inline(always)]
-    pub fn push<V: crate::variant::Variant>(&mut self, pos: &Position<V>) -> &mut Dirties {
+    pub fn push<V: crate::variant::Variant>(&mut self, pos: &Position<V>) -> &mut R::Dirties {
         debug_assert!(self.size < Self::MAX_SIZE);
         let st = &mut self.accumulators[self.size];
         st.computed = [false; COLOR_NB];
         st.block_before = k32h3::block_state(pos);
-        st.dirties.dirty_threats.clear();
         self.size += 1;
-        &mut st.dirties
+        st.record.push(pos)
     }
 
     #[inline(always)]
@@ -208,10 +440,11 @@ impl AccumulatorStack {
                 last_usable_accum,
             );
         } else {
-            let dirty_piece = self.latest().dirties.dirty_piece;
+            let dirty_piece = *self.latest().record.dirty_piece();
 
             // The root's dirty piece is none, so a king move has a state
-            // before it.
+            // before it. An Atomic king never captures, which would explode
+            // it.
             if dirty_piece.pc == make_piece(perspective, KING)
                 && usize::from(self.latest().block_before[perspective.idx()])
                     == k32h3::block_of(pos, perspective)
@@ -269,10 +502,10 @@ impl AccumulatorStack {
             }
 
             let before = usize::from(state.block_before[perspective.idx()]);
-
-            // Threat feature set refreshes require a king move across the
-            // center, i.e., a subset of halfka refreshes
-            if k32h3::requires_refresh(&state.dirties.dirty_piece, perspective, before, psq_block) {
+            if state
+                .record
+                .requires_refresh(perspective, before, psq_block)
+            {
                 return curr_idx;
             }
         }
@@ -295,7 +528,7 @@ impl AccumulatorStack {
 
         for next in begin + 1..self.size {
             let (target, computed) = target_and_source(&mut self.accumulators, next, next - 1);
-            update_accumulator_incremental::<true, V>(
+            update_accumulator_incremental::<true, V, R>(
                 perspective,
                 feature_transformer,
                 ksq,
@@ -323,7 +556,7 @@ impl AccumulatorStack {
 
         for next in (end..self.size - 1).rev() {
             let (target, computed) = target_and_source(&mut self.accumulators, next, next + 1);
-            update_accumulator_incremental::<false, V>(
+            update_accumulator_incremental::<false, V, R>(
                 perspective,
                 feature_transformer,
                 ksq,
@@ -358,7 +591,7 @@ impl AccumulatorStack {
         // once.
         for next in white_begin + 1..=shared_begin {
             let (target, computed) = target_and_source(&mut self.accumulators, next, next - 1);
-            update_accumulator_incremental::<true, V>(
+            update_accumulator_incremental::<true, V, R>(
                 WHITE,
                 feature_transformer,
                 white_ksq,
@@ -369,7 +602,7 @@ impl AccumulatorStack {
         }
         for next in black_begin + 1..=shared_begin {
             let (target, computed) = target_and_source(&mut self.accumulators, next, next - 1);
-            update_accumulator_incremental::<true, V>(
+            update_accumulator_incremental::<true, V, R>(
                 BLACK,
                 feature_transformer,
                 black_ksq,
@@ -381,7 +614,7 @@ impl AccumulatorStack {
 
         for next in shared_begin + 1..self.size {
             let (target, computed) = target_and_source(&mut self.accumulators, next, next - 1);
-            update_accumulator_incremental_both::<V>(
+            update_accumulator_incremental_both::<V, R>(
                 feature_transformer,
                 white_ksq,
                 black_ksq,
@@ -400,19 +633,21 @@ impl AccumulatorStack {
 /// The state at `target`, to update, and the one at `source`, to update it
 /// from.
 #[inline(always)]
-fn target_and_source(
-    states: &mut [AccumulatorState],
+fn target_and_source<R: MoveRecord>(
+    states: &mut [AccumulatorState<R>],
     target: usize,
     source: usize,
-) -> (&mut AccumulatorState, &AccumulatorState) {
+) -> (&mut AccumulatorState<R>, &AccumulatorState<R>) {
     let [target, source] = states
         .get_disjoint_mut([target, source])
         .expect("two states of the stack");
     (target, source)
 }
 
-impl crate::nnue::Accumulators<crate::variant::Chess> for AccumulatorStack {
-    type Dirties = Dirties;
+impl<V: crate::variant::Variant, R: MoveRecord<Dirties = V::Dirties>> crate::nnue::Accumulators<V>
+    for AccumulatorStack<R>
+{
+    type Dirties = R::Dirties;
 
     #[inline(always)]
     fn new() -> LargePageBox<Self> {
@@ -420,12 +655,12 @@ impl crate::nnue::Accumulators<crate::variant::Chess> for AccumulatorStack {
     }
 
     #[inline(always)]
-    fn reset(&mut self, _network: Option<&Network>) {
+    fn reset(&mut self) {
         AccumulatorStack::reset(self);
     }
 
     #[inline(always)]
-    fn push(&mut self, pos: &Position) -> &mut Dirties {
+    fn push(&mut self, pos: &Position<V>) -> &mut R::Dirties {
         AccumulatorStack::push(self, pos)
     }
 
@@ -435,65 +670,15 @@ impl crate::nnue::Accumulators<crate::variant::Chess> for AccumulatorStack {
     }
 }
 
-impl crate::nnue::Accumulators<crate::variant::ThreeCheck> for AccumulatorStack {
-    type Dirties = Dirties;
-
-    #[inline(always)]
-    fn new() -> LargePageBox<Self> {
-        AccumulatorStack::new()
-    }
-
-    #[inline(always)]
-    fn reset(&mut self, _network: Option<&super::threecheck::ThreeCheckNetwork>) {
-        AccumulatorStack::reset(self);
-    }
-
-    #[inline(always)]
-    fn push(&mut self, pos: &Position<crate::variant::ThreeCheck>) -> &mut Dirties {
-        AccumulatorStack::push(self, pos)
-    }
-
-    #[inline(always)]
-    fn pop(&mut self) {
-        AccumulatorStack::pop(self);
-    }
-}
-
-impl crate::nnue::Accumulators<crate::variant::Crazyhouse> for AccumulatorStack {
-    type Dirties = Dirties;
-
-    #[inline(always)]
-    fn new() -> LargePageBox<Self> {
-        AccumulatorStack::new()
-    }
-
-    #[inline(always)]
-    fn reset(&mut self, _network: Option<&super::crazyhouse::CrazyhouseNetwork>) {
-        AccumulatorStack::reset(self);
-    }
-
-    #[inline(always)]
-    fn push(&mut self, pos: &Position<crate::variant::Crazyhouse>) -> &mut Dirties {
-        AccumulatorStack::push(self, pos)
-    }
-
-    #[inline(always)]
-    fn pop(&mut self) {
-        AccumulatorStack::pop(self);
-    }
-}
-
-impl crate::nnue::Caches for AccumulatorCaches {
-    type Network = Network;
-
-    fn new(network: Option<&Network>) -> LargePageBox<Self> {
+impl<const H: u32> crate::nnue::Caches<Network<H>> for AccumulatorCaches {
+    fn new(network: Option<&Network<H>>) -> LargePageBox<Self> {
         match network {
             Some(network) => AccumulatorCaches::new(network),
             None => AccumulatorCaches::empty(),
         }
     }
 
-    fn clear(&mut self, network: &Network) {
+    fn clear(&mut self, network: &Network<H>) {
         AccumulatorCaches::clear(self, network);
     }
 }
@@ -903,13 +1088,13 @@ unsafe fn apply_threat_features<const SIGN: i32>(
 /// and an odd removed row with an odd added one.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn apply_combined_features<R: PsqRows + ?Sized, A: PsqRows + ?Sized>(
+unsafe fn apply_combined_features<R: PsqRows + ?Sized, A: PsqRows + ?Sized, T: ChangedThreats>(
     j: usize,
     acc: &mut Tile,
     psq_removed: &R,
-    thr_removed: &ThreatIndexList,
+    thr_removed: &T,
     psq_added: &A,
-    thr_added: &ThreatIndexList,
+    thr_added: &T,
     feature_transformer: &FeatureTransformer,
     psq_base: *const i8,
 ) {
@@ -941,14 +1126,14 @@ unsafe fn apply_combined_features<R: PsqRows + ?Sized, A: PsqRows + ?Sized>(
 /// piece-square rows removed and ADDED added, whose addresses are found
 /// once for all the tiles.
 #[allow(clippy::too_many_arguments)]
-fn apply_combined_counted<const REMOVED: usize, const ADDED: usize>(
+fn apply_combined_counted<const REMOVED: usize, const ADDED: usize, T: ChangedThreats>(
     feature_transformer: &FeatureTransformer,
     from_acc: &[i16; DIMENSIONS],
     to_acc: &mut [i16; DIMENSIONS],
     psq_added: &PsqIndexList,
     psq_removed: &PsqIndexList,
-    thr_added: &ThreatIndexList,
-    thr_removed: &ThreatIndexList,
+    thr_added: &T,
+    thr_removed: &T,
     psq_weights: &[i8],
 ) {
     const { assert!(REMOVED <= 2 && ADDED <= 2) };
@@ -983,21 +1168,63 @@ fn apply_combined_counted<const REMOVED: usize, const ADDED: usize>(
     }
 }
 
-/// An incremental update of one perspective's accumulation, which removes
-/// and adds one or two piece-square rows each (or (0, 1) / (1, 0) for a
-/// Crazyhouse drop).
+/// An incremental update of one perspective's accumulation by any number of
+/// piece-square rows, as an Atomic capture removes up to ten: they are
+/// applied as a refresh's are.
 #[allow(clippy::too_many_arguments)]
-fn apply_combined<V: crate::variant::Variant>(
+fn apply_combined_any<T: ChangedThreats>(
     feature_transformer: &FeatureTransformer,
     from_acc: &[i16; DIMENSIONS],
     to_acc: &mut [i16; DIMENSIONS],
     psq_added: &PsqIndexList,
     psq_removed: &PsqIndexList,
-    thr_added: &ThreatIndexList,
-    thr_removed: &ThreatIndexList,
+    thr_added: &T,
+    thr_removed: &T,
     psq_weights: &[i8],
 ) {
-    debug_assert!(if V::CRAZYHOUSE {
+    let from = from_acc.as_ptr();
+    let to = to_acc.as_mut_ptr();
+    let psq_weights = psq_weights.as_ptr();
+
+    for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
+        // SAFETY: a tile of the accumulations, and rows of the lists, which
+        // the weights hold.
+        unsafe {
+            let mut acc = load_tile(j, from);
+
+            apply_combined_features(
+                j,
+                &mut acc,
+                psq_removed.as_slice(),
+                thr_removed,
+                psq_added.as_slice(),
+                thr_added,
+                feature_transformer,
+                psq_weights,
+            );
+
+            store_tile(j, to, &acc);
+        }
+    }
+}
+
+/// An incremental update of one perspective's accumulation, which removes
+/// and adds one or two piece-square rows each (or (0, 1) / (1, 0) for a
+/// Crazyhouse drop), or, for Atomic, any number.
+#[allow(clippy::too_many_arguments)]
+fn apply_combined<V: crate::variant::Variant, T: ChangedThreats>(
+    feature_transformer: &FeatureTransformer,
+    from_acc: &[i16; DIMENSIONS],
+    to_acc: &mut [i16; DIMENSIONS],
+    psq_added: &PsqIndexList,
+    psq_removed: &PsqIndexList,
+    thr_added: &T,
+    thr_removed: &T,
+    psq_weights: &[i8],
+) {
+    debug_assert!(if V::ATOMIC {
+        true
+    } else if V::CRAZYHOUSE {
         psq_removed.len() <= 2 && psq_added.len() <= 2
     } else {
         (psq_removed.len() == 1 || psq_removed.len() == 2)
@@ -1011,28 +1238,31 @@ fn apply_combined<V: crate::variant::Variant>(
     );
     debug_assert!(
         thr_removed
+            .as_slice()
             .iter()
-            .chain(thr_added.iter())
+            .chain(thr_added.as_slice())
             .all(|&i| usize::from(i) < THREAT_AND_PP_DIMENSIONS)
     );
 
     // Dispatch once; feature counts and row addresses stay fixed across
     // tiles.
-    let apply = if V::CRAZYHOUSE {
+    let apply = if V::ATOMIC {
+        apply_combined_any::<T>
+    } else if V::CRAZYHOUSE {
         match (psq_removed.len(), psq_added.len()) {
-            (0, 1) => apply_combined_counted::<0, 1>,
-            (1, 0) => apply_combined_counted::<1, 0>,
-            (1, 1) => apply_combined_counted::<1, 1>,
-            (1, _) => apply_combined_counted::<1, 2>,
-            (_, 1) => apply_combined_counted::<2, 1>,
-            _ => apply_combined_counted::<2, 2>,
+            (0, 1) => apply_combined_counted::<0, 1, T>,
+            (1, 0) => apply_combined_counted::<1, 0, T>,
+            (1, 1) => apply_combined_counted::<1, 1, T>,
+            (1, _) => apply_combined_counted::<1, 2, T>,
+            (_, 1) => apply_combined_counted::<2, 1, T>,
+            _ => apply_combined_counted::<2, 2, T>,
         }
     } else {
         match (psq_removed.len(), psq_added.len()) {
-            (1, 1) => apply_combined_counted::<1, 1>,
-            (1, _) => apply_combined_counted::<1, 2>,
-            (_, 1) => apply_combined_counted::<2, 1>,
-            _ => apply_combined_counted::<2, 2>,
+            (1, 1) => apply_combined_counted::<1, 1, T>,
+            (1, _) => apply_combined_counted::<1, 2, T>,
+            (_, 1) => apply_combined_counted::<2, 1, T>,
+            _ => apply_combined_counted::<2, 2, T>,
         }
     };
     apply(
@@ -1048,17 +1278,23 @@ fn apply_combined<V: crate::variant::Variant>(
 }
 
 #[inline(always)]
-fn update_accumulator_incremental<const FORWARD: bool, V: crate::variant::Variant>(
+fn update_accumulator_incremental<
+    const FORWARD: bool,
+    V: crate::variant::Variant,
+    R: MoveRecord,
+>(
     perspective: Color,
     feature_transformer: &FeatureTransformer,
     ksq: Square,
     psq_block: usize,
-    target_state: &mut AccumulatorState,
-    computed: &AccumulatorState,
+    target_state: &mut AccumulatorState<R>,
+    computed: &AccumulatorState<R>,
 ) {
     let p = perspective.idx();
     debug_assert!(computed.computed[p]);
     debug_assert!(!target_state.computed[p]);
+    #[cfg(test)]
+    count_update(0);
 
     // The size must be enough to contain the largest possible update.
     // That might depend on the feature set and generally relies on the
@@ -1066,13 +1302,13 @@ fn update_accumulator_incremental<const FORWARD: bool, V: crate::variant::Varian
     // updates with more added/removed features than MaxActiveDimensions.
     let mut psq_removed = PsqIndexList::new();
     let mut psq_added = PsqIndexList::new();
-    let mut thr_removed = ThreatIndexList::new();
-    let mut thr_added = ThreatIndexList::new();
+    let mut thr_removed = R::ChangedThreats::new();
+    let mut thr_added = R::ChangedThreats::new();
 
-    let dirties = if FORWARD {
-        &target_state.dirties
+    let record = if FORWARD {
+        &target_state.record
     } else {
-        &computed.dirties
+        &computed.record
     };
 
     // Used solely for prefetching
@@ -1095,27 +1331,17 @@ fn update_accumulator_incremental<const FORWARD: bool, V: crate::variant::Varian
             &mut thr_removed,
         )
     };
-    full_threats::append_changed_indices(
+    record.append_changed_threat_indices(
         perspective,
         ksq,
-        &dirties.dirty_threats,
         thr_out,
         thr_in,
         threat_pp_base,
         pf_stride,
     );
-    pp_3wide::append_changed_indices(
-        perspective,
-        ksq,
-        &dirties.dirty_pawn_pairs,
-        thr_out,
-        thr_in,
-        threat_pp_base,
-        pf_stride,
-    );
-    k32h3::append_changed_indices::<V>(perspective, ksq, &dirties.dirty_piece, psq_out, psq_in);
+    record.append_changed_psq_indices::<V>(perspective, ksq, psq_out, psq_in);
 
-    apply_combined::<V>(
+    apply_combined::<V, R::ChangedThreats>(
         feature_transformer,
         &computed.accumulation[p],
         &mut target_state.accumulation[p],
@@ -1130,68 +1356,51 @@ fn update_accumulator_incremental<const FORWARD: bool, V: crate::variant::Varian
 }
 
 #[inline(always)]
-fn update_accumulator_incremental_both<V: crate::variant::Variant>(
+fn update_accumulator_incremental_both<V: crate::variant::Variant, R: MoveRecord>(
     feature_transformer: &FeatureTransformer,
     white_ksq: Square,
     black_ksq: Square,
     white_block: usize,
     black_block: usize,
-    target_state: &mut AccumulatorState,
-    computed: &AccumulatorState,
+    target_state: &mut AccumulatorState<R>,
+    computed: &AccumulatorState<R>,
 ) {
     debug_assert!(computed.computed[WHITE.idx()]);
     debug_assert!(computed.computed[BLACK.idx()]);
     debug_assert!(!target_state.computed[WHITE.idx()]);
     debug_assert!(!target_state.computed[BLACK.idx()]);
+    #[cfg(test)]
+    count_update(1);
 
     let mut psq_removed = [PsqIndexList::new(); COLOR_NB];
     let mut psq_added = [PsqIndexList::new(); COLOR_NB];
-    let mut thr_removed = [ThreatIndexList::new(); COLOR_NB];
-    let mut thr_added = [ThreatIndexList::new(); COLOR_NB];
+    let mut thr_removed = [R::ChangedThreats::new(); COLOR_NB];
+    let mut thr_added = [R::ChangedThreats::new(); COLOR_NB];
 
     let threat_pp_base = feature_transformer.threat_and_pp_weights.0.as_ptr();
     let pf_stride = DIMENSIONS;
 
-    let dirties = &target_state.dirties;
-    {
-        let [white_removed, black_removed] = &mut thr_removed;
-        let [white_added, black_added] = &mut thr_added;
-        full_threats::append_changed_indices_both(
-            white_ksq,
-            black_ksq,
-            &dirties.dirty_threats,
-            white_removed,
-            white_added,
-            black_removed,
-            black_added,
-            threat_pp_base,
-            pf_stride,
-        );
-        pp_3wide::append_changed_indices_both(
-            white_ksq,
-            black_ksq,
-            &dirties.dirty_pawn_pairs,
-            white_removed,
-            white_added,
-            black_removed,
-            black_added,
-            threat_pp_base,
-            pf_stride,
-        );
-    }
+    let record = &target_state.record;
+    record.append_changed_threat_indices_both(
+        white_ksq,
+        black_ksq,
+        &mut thr_removed,
+        &mut thr_added,
+        threat_pp_base,
+        pf_stride,
+    );
     for (perspective, ksq) in [(WHITE, white_ksq), (BLACK, black_ksq)] {
         let p = perspective.idx();
-        k32h3::append_changed_indices::<V>(
+        record.append_changed_psq_indices::<V>(
             perspective,
             ksq,
-            &dirties.dirty_piece,
             &mut psq_removed[p],
             &mut psq_added[p],
         );
     }
 
     for (p, psq_block) in [(WHITE.idx(), white_block), (BLACK.idx(), black_block)] {
-        apply_combined::<V>(
+        apply_combined::<V, R::ChangedThreats>(
             feature_transformer,
             &computed.accumulation[p],
             &mut target_state.accumulation[p],
@@ -1325,22 +1534,24 @@ pub(super) fn append_changed_psq_indices(
 
 /// Updates accumulator for a king move, and also updates the accumulator
 /// cache for the new king position.
-fn update_accumulator_hybrid<V: crate::variant::Variant>(
+fn update_accumulator_hybrid<V: crate::variant::Variant, R: MoveRecord>(
     perspective: Color,
     pos: &Position<V>,
     feature_transformer: &FeatureTransformer,
-    target: &mut AccumulatorState,
-    computed: &AccumulatorState,
+    target: &mut AccumulatorState<R>,
+    computed: &AccumulatorState<R>,
     cache: &mut AccumulatorCaches,
 ) {
     let p = perspective.idx();
-    let dirty_piece = target.dirties.dirty_piece;
+    let dirty_piece = *target.record.dirty_piece();
 
     debug_assert!(dirty_piece.pc == make_piece(perspective, KING));
     debug_assert!(dirty_piece.to != Square::NONE);
     debug_assert!((dirty_piece.from.0 & 0b100) == (dirty_piece.to.0 & 0b100));
     debug_assert!(computed.computed[p]);
     debug_assert!(!target.computed[p]);
+    #[cfg(test)]
+    count_update(2);
 
     let old_ksq = dirty_piece.from;
     let new_ksq = dirty_piece.to;
@@ -1402,23 +1613,13 @@ fn update_accumulator_hybrid<V: crate::variant::Variant>(
     );
 
     // also contain pp indices
-    let mut thr_removed = ThreatIndexList::new();
-    let mut thr_added = ThreatIndexList::new();
+    let mut thr_removed = R::ChangedThreats::new();
+    let mut thr_added = R::ChangedThreats::new();
     let threat_pp_base = feature_transformer.threat_and_pp_weights.0.as_ptr();
     let pf_stride = DIMENSIONS;
-    full_threats::append_changed_indices(
+    target.record.append_changed_threat_indices(
         perspective,
         new_ksq,
-        &target.dirties.dirty_threats,
-        &mut thr_removed,
-        &mut thr_added,
-        threat_pp_base,
-        pf_stride,
-    );
-    pp_3wide::append_changed_indices(
-        perspective,
-        new_ksq,
-        &target.dirties.dirty_pawn_pairs,
         &mut thr_removed,
         &mut thr_added,
         threat_pp_base,
@@ -1473,15 +1674,20 @@ fn update_accumulator_hybrid<V: crate::variant::Variant>(
 }
 
 /// HalfKA data comes from the Finny table entry, while the threats are
-/// built from the active threat features
-fn update_accumulator_refresh_cache<V: crate::variant::Variant>(
+/// built from the active threat features. Atomic's pawn pairs' sums come
+/// from the cache entry of the perspective and its king's half of the
+/// board, brought up to date with the pairs of the pawns that differ: a pawn
+/// move changes a few pairs of the dozens a board holds.
+fn update_accumulator_refresh_cache<V: crate::variant::Variant, R: MoveRecord>(
     perspective: Color,
     feature_transformer: &FeatureTransformer,
     pos: &Position<V>,
-    accumulator: &mut AccumulatorState,
+    accumulator: &mut AccumulatorState<R>,
     cache: &mut AccumulatorCaches,
 ) {
     let p = perspective.idx();
+    #[cfg(test)]
+    count_update(3);
     let psq_block = k32h3::block_of(pos, perspective);
     let ksq = pos.king_square(perspective);
     let entry = &mut cache.entries[psq_block][ksq.idx()][p];
@@ -1505,7 +1711,41 @@ fn update_accumulator_refresh_cache<V: crate::variant::Variant>(
 
     let mut active = ThreatIndexList::new();
     full_threats::append_active_indices(perspective, pos, &mut active);
-    pp_3wide::append_active_indices(perspective, pos, &mut active);
+
+    // Atomic's pairs of the entry's pawns that the board's lack, and those
+    // of the board's that the entry's lack, in lists of their own: at most
+    // 96 each, the most pairs a board holds, but with the threats more than
+    // one list holds. An entry of the board's pawns is used as it is, and a
+    // board without pawns, which has no pairs, leaves its entry as it is.
+    let mut pairs_removed = ThreatIndexList::new();
+    let mut pairs_added = ThreatIndexList::new();
+    let mut pairs_changed = false;
+    let mut pair_acc: *mut i16 = std::ptr::null_mut();
+    if V::ATOMIC {
+        let pawns = [pos.pieces_cpt(WHITE, PAWN), pos.pieces_cpt(BLACK, PAWN)];
+        if (pawns[0] | pawns[1]).any() {
+            let pair_entry = &mut cache.pairs[p][king_half(ksq)];
+            if pair_entry.pawns != pawns {
+                pp_3wide::append_changed_indices(
+                    perspective,
+                    ksq,
+                    &DirtyPawnPairs {
+                        before: pair_entry.pawns,
+                        after: pawns,
+                    },
+                    &mut pairs_removed,
+                    &mut pairs_added,
+                    feature_transformer.threat_and_pp_weights.0.as_ptr(),
+                    DIMENSIONS,
+                );
+                pair_entry.pawns = pawns;
+                pairs_changed = true;
+            }
+            pair_acc = pair_entry.accumulation.as_mut_ptr();
+        }
+    } else {
+        pp_3wide::append_active_indices(perspective, pos, &mut active);
+    }
 
     accumulator.computed[p] = true;
 
@@ -1513,8 +1753,22 @@ fn update_accumulator_refresh_cache<V: crate::variant::Variant>(
     let to_acc = accumulator.accumulation[p].as_mut_ptr();
 
     for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-        // SAFETY: a tile of the accumulations, and rows of the lists.
+        // SAFETY: a tile of the accumulations, Atomic's pairs' entry's among
+        // them where it is used, and rows of the lists.
         unsafe {
+            if V::ATOMIC && pairs_changed {
+                let mut acc = load_tile(j, pair_acc);
+
+                apply_changed_features(
+                    &mut acc,
+                    pairs_removed.as_slice(),
+                    pairs_added.as_slice(),
+                    feature_transformer.threat_and_pp_weights.0.as_ptr().add(j),
+                );
+
+                store_tile(j, pair_acc, &acc);
+            }
+
             let mut acc = load_tile(j, entry_acc);
 
             apply_psq_features(j, &mut acc, &removed, &added, psq_weights);
@@ -1522,10 +1776,33 @@ fn update_accumulator_refresh_cache<V: crate::variant::Variant>(
             store_tile(j, entry_acc, &acc);
 
             apply_threat_features::<1>(j, &mut acc, &active, feature_transformer);
+            if V::ATOMIC && !pair_acc.is_null() {
+                apply::<1>(&mut acc, pair_acc.add(j));
+            }
 
             store_tile(j, to_acc, &acc);
         }
     }
+}
+
+// How many times each way of updating ran on the thread, for the tests to
+// see that they cover each: the paths of `UPDATE_PATHS`.
+#[cfg(test)]
+thread_local! {
+    pub(super) static UPDATES: std::cell::Cell<[usize; 4]> =
+        const { std::cell::Cell::new([0; 4]) };
+}
+
+#[cfg(test)]
+pub(super) const UPDATE_PATHS: [&str; 4] = ["one side", "both sides", "king move", "refresh"];
+
+#[cfg(test)]
+fn count_update(path: usize) {
+    UPDATES.with(|updates| {
+        let mut counts = updates.get();
+        counts[path] += 1;
+        updates.set(counts);
+    });
 }
 
 #[cfg(test)]
@@ -1695,7 +1972,7 @@ mod tests {
         let network = random_network(&mut rng);
         let ft = &network.feature_transformer;
         let mut caches = AccumulatorCaches::new(&network);
-        let mut stack = AccumulatorStack::new();
+        let mut stack = <AccumulatorStack>::new();
 
         // Each position is evaluated after the one before it, so that the
         // king taking the queen among 31 pieces, or the last rook among 26,

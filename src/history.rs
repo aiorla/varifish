@@ -201,7 +201,8 @@ pub fn continuation_correction_index(pc: Piece, to: Square) -> u16 {
 
 #[derive(Default, Debug)]
 pub struct CorrectionBundle {
-    pub pawn: AtomicStatsEntry<CORRECTION_HISTORY_LIMIT>,
+    /// Indexed by whether a queen is on the board
+    pub pawn: [AtomicStatsEntry<CORRECTION_HISTORY_LIMIT>; 2],
     pub minor: AtomicStatsEntry<CORRECTION_HISTORY_LIMIT>,
     pub non_pawn_white: AtomicStatsEntry<CORRECTION_HISTORY_LIMIT>,
     pub non_pawn_black: AtomicStatsEntry<CORRECTION_HISTORY_LIMIT>,
@@ -212,7 +213,8 @@ impl FillShared for CorrectionBundle {
     unsafe fn fill_shared(&self, v: i32) {
         // SAFETY: nor the bundle's entries.
         unsafe {
-            self.pawn.fill_shared(v);
+            self.pawn[0].fill_shared(v);
+            self.pawn[1].fill_shared(v);
             self.minor.fill_shared(v);
             self.non_pawn_white.fill_shared(v);
             self.non_pawn_black.fill_shared(v);

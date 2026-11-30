@@ -1,9 +1,10 @@
 //! The Makefile downloads each variant's network by the name the engine
-//! loads by default, so that `make atomic-net`, `make 3check-net`, `make
-//! crazyhouse-net` and `make antichess-net` fetch the networks the program
-//! looks for, and checks each against a whole SHA-256 whose first 12 digits
-//! are the name's.
+//! loads by default, so that `make chess-net`, `make atomic-net`, `make
+//! 3check-net`, `make crazyhouse-net` and `make antichess-net` fetch the
+//! networks the program looks for, and checks each against a whole SHA-256
+//! whose first 12 digits are the name's.
 
+use varifish::evaluate;
 use varifish::nnue::{antichess, atomic, crazyhouse, threecheck};
 
 /// The value the Makefile gives `variable`, as `VARIABLE = value`.
@@ -20,6 +21,7 @@ fn makefile_value(makefile: &str, variable: &str) -> String {
 fn the_makefile_names_and_pins_each_variants_default_network() {
     let makefile = include_str!("../Makefile");
     for (variable, prefix, default) in [
+        ("CHESS_NET", "chess-", evaluate::EVAL_FILE_DEFAULT_NAME),
         ("ATOMIC_NET", "atomic-", atomic::EVAL_FILE_DEFAULT_NAME),
         (
             "THREE_CHECK_NET",

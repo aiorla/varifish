@@ -66,7 +66,7 @@ pub fn trace<V: Variant>(
     network: &Network,
     caches: &mut AccumulatorCaches,
 ) -> String {
-    let mut accumulators = AccumulatorStack::new();
+    let mut accumulators = <AccumulatorStack>::new();
     accumulators.reset();
 
     let t = network.trace_evaluate(pos, &mut accumulators, caches);

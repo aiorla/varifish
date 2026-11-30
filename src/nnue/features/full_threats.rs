@@ -216,91 +216,18 @@ pub fn make_index(
         + u32::from(THREAT_LUTS.lut2[attacker.type_of().idx()][from_oriented][to_oriented])
 }
 
-/// Get a list of indices for active features
+/// Get a list of indices for active features: those of
+/// `append_active_indices_of`, in a function of its own, which a refresh
+/// calls.
 pub fn append_active_indices<V: Variant>(
     perspective: Color,
     pos: &Position<V>,
     active: &mut IndexList,
 ) {
-    let ksq = pos.king_square(perspective);
-    let occupied = pos.pieces();
-    let pawn_targets = pos.pieces_pt2(KNIGHT, ROOK);
-    let minor_slider_targets = pos.pieces_pt2(PAWN, KNIGHT) | pos.pieces_pt2(BISHOP, ROOK);
-    let queen_targets = minor_slider_targets | pos.pieces_pt(QUEEN);
-
-    let mut process_pawn_attacks = |c: Color, attk_dir: Direction| {
-        let c_pawns = pos.pieces_cpt(c, PAWN);
-        let mut attacks = shift(c_pawns, attk_dir) & pawn_targets;
-        while attacks.any() {
-            let to = attacks.pop_lsb();
-            let from = to - attk_dir;
-            let attacked = pos.piece_on(to);
-            let attacker = make_piece(c, PAWN);
-            let index = make_index(perspective, attacker, from, to, attacked, ksq);
-            active.push_back_if_lt(index as u16, FullThreats::DIMENSIONS as u16);
-        }
-    };
-
-    process_pawn_attacks(WHITE, NORTH_EAST);
-    process_pawn_attacks(WHITE, NORTH_WEST);
-
-    process_pawn_attacks(BLACK, SOUTH_WEST);
-    process_pawn_attacks(BLACK, SOUTH_EAST);
-
-    // Spelled out, so that each piece type gets its own loop.
-    let targets = [
-        queen_targets,
-        minor_slider_targets,
-        minor_slider_targets,
-        queen_targets,
-    ];
-    for c in [WHITE, BLACK] {
-        let mut append = |pt: PieceType| {
-            let targets = targets[pt.idx() - KNIGHT.idx()];
-            append_piece_threats(
-                perspective,
-                pos,
-                make_piece(c, pt),
-                targets,
-                occupied,
-                ksq,
-                active,
-            )
-        };
-        append(KNIGHT);
-        append(BISHOP);
-        append(ROOK);
-        append(QUEEN);
-    }
+    append_active_indices_of(perspective, pos, active);
 }
 
-#[inline(always)]
-fn append_piece_threats<V: Variant>(
-    perspective: Color,
-    pos: &Position<V>,
-    attacker: Piece,
-    targets: Bitboard,
-    occupied: Bitboard,
-    ksq: Square,
-    active: &mut IndexList,
-) {
-    let mut bb = pos.pieces_cpt(attacker.color(), attacker.type_of());
-    while bb.any() {
-        let from = bb.pop_lsb();
-        let mut attacks = attacks_bb(attacker.type_of(), from, occupied) & targets;
-        while attacks.any() {
-            let to = attacks.pop_lsb();
-            let attacked = pos.piece_on(to);
-            let index = make_index(perspective, attacker, from, to, attacked, ksq);
-            active.push_back_if_lt(index as u16, FullThreats::DIMENSIONS as u16);
-        }
-    }
-}
-
-/// `append_active_indices` on any board, as Atomic's positions. Chess keeps
-/// its own copy, whose machine code a generic function would change. Inlined
-/// into the refresh of each of Atomic's networks with threats, as it was when
-/// one network alone called it.
+/// The indices of the active features of any board, as the trainer's.
 #[inline(always)]
 pub fn append_active_indices_of<B: ThreatBoard>(
     perspective: Color,

@@ -1,8 +1,7 @@
 //! The networks varifish evaluates with, one per variant, each kept as
 //! Stockfish keeps its own: the network last loaded, the name it was loaded
-//! by, and the description in its file. EvalFile names a network of either
-//! variant, which its file's header tells apart, so that the options of
-//! Stockfish and of Atomic-Stockfish both work.
+//! by, and the description in its file. EvalFile names a network of any
+//! variant, which its file's header tells apart.
 //!
 //! A translation into Rust, modified for varifish in 2026, of the network's
 //! parts of Stockfish's `nnue/network.cpp` and `engine.cpp`: Stockfish, a UCI
@@ -19,6 +18,7 @@ use super::crazyhouse::CrazyhouseNetwork;
 use super::network::Network as ChessNetwork;
 use super::threecheck::ThreeCheckNetwork;
 use crate::memory::LargePageBox;
+use crate::shm::SystemWideShared;
 
 /// A network as its file holds it.
 pub trait NetworkFile: Send + Sync + Sized + 'static {
@@ -36,15 +36,22 @@ pub trait NetworkFile: Send + Sync + Sized + 'static {
     fn kind(&self) -> &'static str;
 
     /// Where the default network can be downloaded
-    fn download_url() -> String;
+    fn download_url() -> String {
+        format!(
+            "https://github.com/aiorla/varifish/releases/download/networks/{}",
+            Self::DEFAULT_NAME
+        )
+    }
 
     /// The size in MiB and the dimensions, as verify reports them.
     fn size_and_dimensions(&self) -> String;
 }
 
 /// A network, the name it was loaded by, and the description in its file.
+/// The network is shared with the other varifish processes on the machine
+/// that load the same one, as Stockfish shares its own.
 pub struct EvalFile<N: NetworkFile> {
-    network: Option<LargePageBox<N>>,
+    network: Option<SystemWideShared<N>>,
     // Selected net name, either via uci option or default
     current: Option<PathBuf>,
     // Net description extracted from the net file
@@ -78,16 +85,11 @@ impl<N: NetworkFile> EvalFile<N> {
     }
 
     /// Loads the network `eval_file_path` names, or the default one if it
-    /// is empty, unless it is the one loaded: the default network embedded
-    /// in the binary, or else the file at that path, relative to the
-    /// working directory or else to `root_directory`. The network loaded
-    /// stays if none of these is a network.
-    pub fn load(&mut self, root_directory: &Path, eval_file_path: &Path, embedded: &[u8]) {
+    /// is empty, unless it is the one loaded: the file at that path,
+    /// relative to the working directory or else to `root_directory`. The
+    /// network loaded stays if neither is a network.
+    pub fn load(&mut self, root_directory: &Path, eval_file_path: &Path) {
         let eval_file_path = Self::requested(eval_file_path);
-
-        if !self.is_current(eval_file_path) && eval_file_path == Path::new(N::DEFAULT_NAME) {
-            self.load_bytes(eval_file_path, embedded);
-        }
 
         for directory in [Path::new(""), root_directory] {
             if !self.is_current(eval_file_path) {
@@ -103,7 +105,7 @@ impl<N: NetworkFile> EvalFile<N> {
     #[cfg(test)]
     pub fn with_network(network: LargePageBox<N>) -> EvalFile<N> {
         EvalFile {
-            network: Some(network),
+            network: Some(SystemWideShared::new(network, 0)),
             current: Some(PathBuf::from(N::DEFAULT_NAME)),
             net_description: Vec::new(),
         }
@@ -116,7 +118,9 @@ impl<N: NetworkFile> EvalFile<N> {
     /// Loads the network in `bytes`, if they are one, by the name `name`.
     fn load_bytes(&mut self, name: &Path, bytes: &[u8]) {
         if let Some((network, description)) = N::read(bytes) {
-            self.network = Some(network);
+            // The old network goes first, so that a process never holds two.
+            self.network = None;
+            self.network = Some(SystemWideShared::new(network, 0));
             self.current = Some(name.to_path_buf());
             self.net_description = description;
         }
@@ -133,8 +137,8 @@ impl<N: NetworkFile> EvalFile<N> {
 
         let default_name = Path::new(N::DEFAULT_NAME);
         if filename.is_none() && current != default_name {
-            return "Failed to export a net. A non-embedded net can only be \
-                    saved if the filename is specified"
+            return "Failed to export a net. A net other than the default one can \
+                    only be saved if the filename is specified"
                 .to_string();
         }
 
@@ -161,26 +165,22 @@ impl<N: NetworkFile> EvalFile<N> {
         );
         let msg3 = "The UCI option EvalFile might need to specify the full path, \
                     including the directory name, to the network file.";
-        let url = N::download_url();
-        let msg4 = format!("The default net can be downloaded from: {url}");
-        // A download named otherwise, as Atomic-Stockfish's, must be renamed.
-        let rename = if url.ends_with(&format!("/{}", N::DEFAULT_NAME)) {
-            String::new()
-        } else {
-            format!(
-                "ERROR: Save it as {} next to the engine.\n",
-                N::DEFAULT_NAME
-            )
-        };
+        let msg4 = format!(
+            "The default net can be downloaded from: {}",
+            N::download_url()
+        );
         let msg5 = "The engine will be terminated now.";
 
-        format!(
-            "ERROR: {msg1}\nERROR: {msg2}\nERROR: {msg3}\nERROR: {msg4}\n{rename}ERROR: {msg5}\n"
-        )
+        format!("ERROR: {msg1}\nERROR: {msg2}\nERROR: {msg3}\nERROR: {msg4}\nERROR: {msg5}\n")
     }
 
-    /// The line describing the network loaded, which is loaded.
+    /// The lines describing the network loaded, which is loaded, and where
+    /// it lives, as Stockfish reports its network's replicas.
     fn describe(&self) -> String {
+        format!("{}\n{}", self.description(), self.replica())
+    }
+
+    fn description(&self) -> String {
         let network = self.network().expect("a network is loaded");
         let current = self.current.as_deref().unwrap_or(Path::new(""));
         format!(
@@ -190,11 +190,16 @@ impl<N: NetworkFile> EvalFile<N> {
             network.size_and_dimensions()
         )
     }
+
+    fn replica(&self) -> String {
+        let network = self.network.as_ref().expect("a network is loaded");
+        format!("Network replica 1: {}", network.status().describe())
+    }
 }
 
-/// How Atomic is evaluated, as Atomic-Stockfish's "Use NNUE" chooses: by
-/// the network as Fairy-Stockfish trained it, or by the network's output
-/// alone. Chess always uses its network.
+/// How variant evaluations apply scaling, as Atomic-Stockfish's "Use NNUE"
+/// chooses: scaled as searches evaluate (`true`), or the network's raw output
+/// alone (`pure`, as the training data is labelled). Chess always scales its network.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UseNnue {
     #[default]
@@ -232,7 +237,7 @@ pub struct Networks {
 
 impl Networks {
     const DEFAULTS: [&'static str; 5] = [
-        ChessNetwork::DEFAULT_NAME,
+        <ChessNetwork>::DEFAULT_NAME,
         AtomicNetwork::DEFAULT_NAME,
         ThreeCheckNetwork::DEFAULT_NAME,
         CrazyhouseNetwork::DEFAULT_NAME,
@@ -243,34 +248,36 @@ impl Networks {
     /// into the variant whose network the file holds: if EvalFile is empty,
     /// each variant's default network, and otherwise the file named, which
     /// is read once for all variants.
-    pub fn load(&mut self, root_directory: &Path, eval_file_path: &Path, embedded: &[u8]) {
+    pub fn load(&mut self, root_directory: &Path, eval_file_path: &Path) {
         if eval_file_path.as_os_str().is_empty() {
-            self.chess.load(root_directory, eval_file_path, embedded);
-            self.atomic.load(root_directory, eval_file_path, &[]);
-            self.threecheck.load(root_directory, eval_file_path, &[]);
-            self.crazyhouse.load(root_directory, eval_file_path, &[]);
-            self.antichess.load(root_directory, eval_file_path, &[]);
+            self.chess.load(root_directory, eval_file_path);
+            self.atomic.load(root_directory, eval_file_path);
+            self.threecheck.load(root_directory, eval_file_path);
+            self.crazyhouse.load(root_directory, eval_file_path);
+            self.antichess.load(root_directory, eval_file_path);
             return;
         }
 
         let loaded = |networks: &Networks| networks.is_any_current(eval_file_path);
 
-        if !loaded(self) && eval_file_path == Path::new(ChessNetwork::DEFAULT_NAME) {
-            self.chess.load_bytes(eval_file_path, embedded);
-        }
-
         for directory in [Path::new(""), root_directory] {
             if !loaded(self) {
                 // A file that cannot be read loads nothing.
                 if let Ok(bytes) = fs::read(directory.join(eval_file_path)) {
-                    self.chess.load_bytes(eval_file_path, &bytes);
-                    self.atomic.load_bytes(eval_file_path, &bytes);
-                    self.threecheck.load_bytes(eval_file_path, &bytes);
-                    self.crazyhouse.load_bytes(eval_file_path, &bytes);
-                    self.antichess.load_bytes(eval_file_path, &bytes);
+                    self.load_bytes(eval_file_path, &bytes);
                 }
             }
         }
+    }
+
+    /// Loads the network in `bytes`, if they are one of any variant, by the
+    /// name `name`.
+    pub fn load_bytes(&mut self, name: &Path, bytes: &[u8]) {
+        self.chess.load_bytes(name, bytes);
+        self.atomic.load_bytes(name, bytes);
+        self.threecheck.load_bytes(name, bytes);
+        self.crazyhouse.load_bytes(name, bytes);
+        self.antichess.load_bytes(name, bytes);
     }
 
     fn is_any_current(&self, path: &Path) -> bool {
@@ -331,10 +338,11 @@ impl Networks {
         }
         if self.chess.network().is_some() {
             return Ok(format!(
-                "{} ({label} bootstrap; for {label}'s own network, save {} from {} next to the engine)",
-                self.chess.describe(),
+                "{} ({label} bootstrap; for {label}'s own network, save {} from {} next to the engine)\n{}",
+                self.chess.description(),
                 N::DEFAULT_NAME,
-                N::download_url()
+                N::download_url(),
+                self.chess.replica()
             ));
         }
         Err(EvalFile::<N>::not_loaded(Path::new(N::DEFAULT_NAME)))
@@ -389,17 +397,17 @@ mod tests {
         let atomic_file = directory.join("atomic.nnue");
         fs::write(
             &chess_file,
-            ChessNetwork::zeroed_with_stacks(1).write(b"chess"),
+            <ChessNetwork>::zeroed_with_stacks(1).write(b"chess"),
         )
         .unwrap();
         fs::write(
             &atomic_file,
-            crate::nnue::atomic::sfnnv20::Network::zeroed(1).write(b"atomic"),
+            AtomicNetwork::zeroed_with_stacks(1).write(b"atomic"),
         )
         .unwrap();
 
         let mut networks = Networks::default();
-        networks.load(&directory, Path::new("atomic.nnue"), &[]);
+        networks.load(&directory, Path::new("atomic.nnue"));
         assert!(networks.chess.network().is_none());
         assert_eq!(
             networks.atomic.current.as_deref(),
@@ -408,7 +416,7 @@ mod tests {
         assert_eq!(networks.atomic.net_description, b"atomic");
 
         // The chess network loads beside it; neither file is the other's.
-        networks.load(&directory, Path::new("chess.nnue"), &[]);
+        networks.load(&directory, Path::new("chess.nnue"));
         assert_eq!(
             networks.chess.current.as_deref(),
             Some(Path::new("chess.nnue"))
@@ -429,7 +437,7 @@ mod tests {
         // Without an Atomic network, Atomic cannot be evaluated, whatever
         // EvalFile names.
         let mut chess_only = Networks::default();
-        chess_only.load(&directory, Path::new("chess.nnue"), &[]);
+        chess_only.load(&directory, Path::new("chess.nnue"));
         let missing = chess_only
             .verify(&chess_only.atomic, Path::new("chess.nnue"))
             .unwrap_err();

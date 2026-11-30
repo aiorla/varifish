@@ -13,9 +13,9 @@
 //!     cargo run --release --example evalspeed [PLIES [SEED [EVALFILE]]] < positions
 //!
 //! The walks are chess's, with the default network from nets/, where `make
-//! net` downloads it, unless EVALFILE names a network, of chess or of
-//! Atomic, whose variant they then walk. Atomic's walks take the network's
-//! output alone (`Use NNUE` pure), as Atomic-Stockfish's walk does.
+//! chess-net` downloads it, unless EVALFILE names a network of any variant,
+//! whose variant they then walk. Atomic's walks take the network's output
+//! alone (`Use NNUE` pure).
 
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
             .join(EVAL_FILE_DEFAULT_NAME),
     };
     let mut networks = Networks::default();
-    networks.load(Path::new(""), &path, &[]);
+    networks.load(Path::new(""), &path);
 
     let result = if networks.chess.network().is_some() {
         walk::<Chess>(&networks, plies, seed)
@@ -57,7 +57,7 @@ fn main() -> ExitCode {
         walk::<Antichess>(&networks, plies, seed)
     } else {
         Err(format!(
-            "{} is not a network; make net downloads the default one",
+            "{} is not a network; make chess-net downloads the default one",
             path.display()
         ))
     };
@@ -99,7 +99,7 @@ fn walk<V: Variant>(networks: &Networks, plies: usize, seed: u64) -> Result<(), 
 
         let mut pos =
             Position::<V>::from_fen(&line[2..], line.starts_with('1')).map_err(|e| e.0)?;
-        accumulators.reset(V::eval_file(networks).network());
+        accumulators.reset();
 
         let mut evaluate = |pos: &Position<V>, accumulators: &mut V::Accumulators| {
             let value = V::evaluate(

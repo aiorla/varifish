@@ -70,18 +70,12 @@ pub struct UciEngine {
 }
 
 impl UciEngine {
-    /// An engine answering on `out`, and reporting the bench on `err`, with
-    /// the default network embedded in the binary, `embedded_network`, or
-    /// none if it is empty. Network files are looked for in the working
-    /// directory and in `binary_directory`.
-    pub fn new(
-        out: Output,
-        err: Output,
-        binary_directory: PathBuf,
-        embedded_network: &'static [u8],
-    ) -> UciEngine {
+    /// An engine answering on `out`, and reporting the bench on `err`.
+    /// Network files are looked for in the working directory and in
+    /// `binary_directory`.
+    pub fn new(out: Output, err: Output, binary_directory: PathBuf) -> UciEngine {
         let mut uci = UciEngine {
-            engine: Engine::new(binary_directory, embedded_network),
+            engine: Engine::new(binary_directory),
             out,
             err,
             current_cmd: String::new(),
@@ -668,6 +662,7 @@ fn on_bestmove(out: &Output, bestmove: &str, ponder: &str) {
 mod tests {
     use super::*;
     use crate::engine::{MAX_HASH_MB, available_processors};
+    use crate::memory::LargePageBox;
     use crate::nnue::architecture::RAW_LAYER_STACKS;
     use crate::nnue::atomic::AtomicNetwork;
     use crate::nnue::eval_file::{EvalFile, Networks};
@@ -683,12 +678,7 @@ mod tests {
     fn engine() -> (UciEngine, Buffer, Buffer) {
         let out = Buffer::default();
         let err = Buffer::default();
-        let engine = UciEngine::new(
-            out.clone(),
-            err.clone(),
-            PathBuf::from("no such directory"),
-            &[],
-        );
+        let engine = UciEngine::new(out.clone(), err.clone(), PathBuf::from("no such directory"));
         (engine, out, err)
     }
 
@@ -696,18 +686,18 @@ mod tests {
     /// Atomic's stores 4 layer stacks, the others falling back to the
     /// first.
     fn engine_with_network() -> (UciEngine, Buffer, Buffer) {
-        engine_with_atomic_network(AtomicNetwork::Sfnnv20(
-            crate::nnue::atomic::sfnnv20::Network::zeroed(4),
-        ))
+        engine_with_atomic_network(AtomicNetwork::zeroed_with_stacks(4))
     }
 
     /// An engine with chess's network of zeros, which stores every layer
     /// stack, and the Atomic network given.
-    fn engine_with_atomic_network(atomic: AtomicNetwork) -> (UciEngine, Buffer, Buffer) {
+    fn engine_with_atomic_network(
+        atomic: LargePageBox<AtomicNetwork>,
+    ) -> (UciEngine, Buffer, Buffer) {
         let (mut engine, out, err) = engine();
         engine.engine.set_networks(Networks {
             chess: EvalFile::with_network(ChessNetwork::zeroed_with_stacks(RAW_LAYER_STACKS)),
-            atomic: EvalFile::with_network(atomic.boxed()),
+            atomic: EvalFile::with_network(atomic),
             threecheck: EvalFile::default(),
             crazyhouse: EvalFile::default(),
             antichess: EvalFile::default(),
@@ -752,9 +742,25 @@ mod tests {
         )
     }
 
-    const NETWORK_INFO: &str = "info string NNUE evaluation using nn-bddd9d57eb87.nnue \
-                                (135MiB, (131952, 1024, 32, 32, 1))\n\
-                                info string Network replica 1: Local memory.\n";
+    /// Where the network lives: shared between processes on Linux.
+    #[cfg(target_os = "linux")]
+    macro_rules! replica {
+        () => {
+            "info string Network replica 1: Shared memory.\n"
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    macro_rules! replica {
+        () => {
+            "info string Network replica 1: Local memory.\n"
+        };
+    }
+
+    const NETWORK_INFO: &str = concat!(
+        "info string NNUE evaluation using chess-684d0e60e71d.nnue \
+         (135MiB, (131952, 1024, 32, 32, 1))\n",
+        replica!()
+    );
 
     #[test]
     fn uci_lists_the_options() {
@@ -784,7 +790,7 @@ mod tests {
                  option name Syzygy50MoveRule type check default true\n\
                  option name SyzygyProbeLimit type spin default 7 min 0 max 7\n\
                  option name Use NNUE type combo default true var true var pure\n\
-                 option name EvalFile type string default nn-bddd9d57eb87.nnue\nuciok\n\
+                 option name EvalFile type string default <empty>\nuciok\n\
                  readyok\n"
             )
         );
@@ -876,12 +882,12 @@ mod tests {
                 "readyok\n{}\
                  info string ERROR: Network evaluation parameters compatible with the engine \
                  must be available.\n\
-                 info string ERROR: The network file nn-bddd9d57eb87.nnue was not loaded \
+                 info string ERROR: The network file chess-684d0e60e71d.nnue was not loaded \
                  successfully.\n\
                  info string ERROR: The UCI option EvalFile might need to specify the full \
                  path, including the directory name, to the network file.\n\
                  info string ERROR: The default net can be downloaded from: \
-                 https://tests.stockfishchess.org/api/nn/nn-bddd9d57eb87.nnue\n\
+                 https://github.com/aiorla/varifish/releases/download/networks/chess-684d0e60e71d.nnue\n\
                  info string ERROR: The engine will be terminated now.\n",
                 go_info(1)
             )
@@ -1099,10 +1105,12 @@ mod tests {
 
     const ATOMIC: &str = "setoption name UCI_Variant value atomic\n";
 
-    const ATOMIC_NETWORK_INFO: &str = "info string NNUE evaluation using Atomic \
-                                       FullThreats+PP_3Wide+K32H3 SFNNv20 \
-                                       atomic-b0d279b9e021.nnue (128MiB, (131952, 1024, 32, 32, 1))\n\
-                                       info string Network replica 1: Local memory.\n";
+    const ATOMIC_NETWORK_INFO: &str = concat!(
+        "info string NNUE evaluation using Atomic \
+         FullThreats+PP_3Wide+K32H3 SFNNv20 \
+         atomic-b0d279b9e021.nnue (128MiB, (131952, 1024, 32, 32, 1))\n",
+        replica!()
+    );
 
     #[test]
     fn atomic_perft_needs_no_network() {

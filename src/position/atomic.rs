@@ -13,8 +13,7 @@
 //! Unlike Atomic-Stockfish:
 //!
 //! - Moves are generated legal, as Stockfish's master generates chess moves,
-//!   rather than filtered, captures and quiet moves in check too, for the
-//!   move picker, which has no evasion stage.
+//!   rather than filtered, captures and quiet moves in check too.
 //! - The side to move's checkers are kept with the position, as in chess,
 //!   rather than worked out whenever the search asks whether it is in check.
 //! - The en passant square is recorded only when a legal en passant capture
@@ -73,6 +72,34 @@ fn adjacent(s1: Square, s2: Square) -> bool {
 /// Rules that positions of any variant can compute, which the code shared by
 /// all variants calls for Atomic.
 impl<V: Variant> Position<V> {
+    /// What a capture of the side to move explodes: the other side's pieces
+    /// less its own, the capturer included, in the values of the static
+    /// exchange evaluation below, which counts the same blast. Kings count
+    /// nothing.
+    pub fn atomic_blast_value(&self, m: Move) -> Value {
+        debug_assert!(self.capture(m));
+
+        let us = self.side_to_move;
+        let to = m.to_sq();
+        let victim = if m.type_of() == EN_PASSANT {
+            make_piece(!us, PAWN)
+        } else {
+            self.piece_on(to)
+        };
+        let mut value = ATOMIC_CAPTURE_PIECE_VALUE[victim.idx()]
+            - ATOMIC_CAPTURE_PIECE_VALUE[self.moved_piece(m).idx()];
+        let bystanders = pseudo_attacks(KING, to)
+            & self.pieces()
+            & !self.pieces_pt(PAWN)
+            & !square_bb(m.from_sq());
+        for s in bystanders {
+            let pc = self.piece_on(s);
+            let v = ATOMIC_CAPTURE_PIECE_VALUE[pc.idx()];
+            value += if pc.color() == us { -v } else { v };
+        }
+        value
+    }
+
     /// The pieces of `!c` attacking the king of `c`: none when either king is
     /// missing or the kings are adjacent.
     #[inline(always)]
@@ -379,57 +406,6 @@ impl<V: Variant> Position<V> {
 
         Ok(())
     }
-}
-
-/// The rules of Atomic, which the `Variant` implementation of `Atomic` calls.
-impl Position<Atomic> {
-    /// Tests whether a move, possibly corrupt as moves from the transposition
-    /// table can be, is legal.
-    pub(crate) fn atomic_legal(&self, m: Move) -> bool {
-        let us = self.side_to_move;
-        let from = m.from_sq();
-        let to = m.to_sq();
-        let pc = self.moved_piece(m);
-
-        if !self.has_king(WHITE) || !self.has_king(BLACK) {
-            return false;
-        }
-
-        // Uncommon cases use the slower but simpler test.
-        if m.type_of() != NORMAL {
-            return MoveList::new::<ALL>(self).contains(m);
-        }
-
-        // Not a promotion, so the promotion bits must be empty.
-        debug_assert!(m.promotion_type() == KNIGHT);
-
-        if pc == NO_PIECE || pc.color() != us || self.pieces_c(us).has(to) {
-            return false;
-        }
-
-        if pc.type_of() == PAWN {
-            // Promotions were handled above, so the pawn cannot reach the last
-            // rank.
-            if (RANK_8_BB | RANK_1_BB).has(to) {
-                return false;
-            }
-
-            let is_capture = (pawn_attacks(us, from) & self.pieces_c(!us)).has(to);
-            let is_single_push = from + pawn_push(us) == to && self.empty(to);
-            let is_double_push = from + 2 * pawn_push(us) == to
-                && from.relative_rank(us) == RANK_2
-                && self.empty(to)
-                && self.empty(to - pawn_push(us));
-
-            if !(is_capture || is_single_push || is_double_push) {
-                return false;
-            }
-        } else if !attacks_bb(pc.type_of(), from, self.pieces()).has(to) {
-            return false;
-        }
-
-        self.atomic_is_legal(m)
-    }
 
     /// A capture by which the side to move, which has a king, explodes the
     /// other king and wins at once, or `Move::none()`: one onto a piece next
@@ -485,6 +461,57 @@ impl Position<Atomic> {
 
         ring.into_iter()
             .any(|s| !adjacent(s, their_ksq) && (self.attackers_to(s) & capturers).any())
+    }
+}
+
+/// The rules of Atomic, which the `Variant` implementation of `Atomic` calls.
+impl Position<Atomic> {
+    /// Tests whether a move, possibly corrupt as moves from the transposition
+    /// table can be, is legal.
+    pub(crate) fn atomic_legal(&self, m: Move) -> bool {
+        let us = self.side_to_move;
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let pc = self.moved_piece(m);
+
+        if !self.has_king(WHITE) || !self.has_king(BLACK) {
+            return false;
+        }
+
+        // Uncommon cases use the slower but simpler test.
+        if m.type_of() != NORMAL {
+            return MoveList::new::<ALL>(self).contains(m);
+        }
+
+        // Not a promotion, so the promotion bits must be empty.
+        debug_assert!(m.promotion_type() == KNIGHT);
+
+        if pc == NO_PIECE || pc.color() != us || self.pieces_c(us).has(to) {
+            return false;
+        }
+
+        if pc.type_of() == PAWN {
+            // Promotions were handled above, so the pawn cannot reach the last
+            // rank.
+            if (RANK_8_BB | RANK_1_BB).has(to) {
+                return false;
+            }
+
+            let is_capture = (pawn_attacks(us, from) & self.pieces_c(!us)).has(to);
+            let is_single_push = from + pawn_push(us) == to && self.empty(to);
+            let is_double_push = from + 2 * pawn_push(us) == to
+                && from.relative_rank(us) == RANK_2
+                && self.empty(to)
+                && self.empty(to - pawn_push(us));
+
+            if !(is_capture || is_single_push || is_double_push) {
+                return false;
+            }
+        } else if !attacks_bb(pc.type_of(), from, self.pieces()).has(to) {
+            return false;
+        }
+
+        self.atomic_is_legal(m)
     }
 
     /// Tests whether a legal move gives check, which the explosion of a
@@ -642,7 +669,7 @@ impl Position<Atomic> {
         // The ply counters; rule50 is reset below for captures and pawn moves.
         self.game_ply += 1;
         st.rule50 += 1;
-        st.plies_from_null += 1;
+        st.rep_window += 1;
         st.extra = AtomicState::default();
 
         let us = self.side_to_move;
@@ -711,6 +738,7 @@ impl Position<Atomic> {
                 blast,
             };
             st.rule50 = 0;
+            st.rep_window = 0;
         } else if m.type_of() == CASTLING {
             debug_assert!(pc == make_piece(us, KING));
 
@@ -747,6 +775,7 @@ impl Position<Atomic> {
             if pc.type_of() == PAWN {
                 st.pawn_key ^= keys;
                 st.rule50 = 0;
+                st.rep_window = 0;
 
                 if m.type_of() == PROMOTION {
                     let promotion = make_piece(us, m.promotion_type());
@@ -826,7 +855,7 @@ impl Position<Atomic> {
         // occur since the last irreversible move. The piece placement, in
         // addition to the key, makes it exact.
         st.repetition = 0;
-        let end = st.rule50.min(st.plies_from_null);
+        let end = st.rep_window;
         if end >= 4 {
             let n = self.states.len();
             let mut i = 4;
@@ -954,34 +983,6 @@ impl Position<Atomic> {
         self.game_ply -= 1;
 
         debug_assert_eq!(self.check(), Ok(()));
-    }
-
-    /// What a capture of the side to move explodes: the other side's pieces
-    /// less its own, the capturer included, in the values of the static
-    /// exchange evaluation below, which counts the same blast. Kings count
-    /// nothing.
-    pub fn atomic_blast_value(&self, m: Move) -> Value {
-        debug_assert!(self.capture(m));
-
-        let us = self.side_to_move;
-        let to = m.to_sq();
-        let victim = if m.type_of() == EN_PASSANT {
-            make_piece(!us, PAWN)
-        } else {
-            self.piece_on(to)
-        };
-        let mut value = ATOMIC_CAPTURE_PIECE_VALUE[victim.idx()]
-            - ATOMIC_CAPTURE_PIECE_VALUE[self.moved_piece(m).idx()];
-        let bystanders = pseudo_attacks(KING, to)
-            & self.pieces()
-            & !self.pieces_pt(PAWN)
-            & !square_bb(m.from_sq());
-        for s in bystanders {
-            let pc = self.piece_on(s);
-            let v = ATOMIC_CAPTURE_PIECE_VALUE[pc.idx()];
-            value += if pc.color() == us { -v } else { v };
-        }
-        value
     }
 
     /// Tests whether Atomic-Stockfish's static exchange evaluation of a move

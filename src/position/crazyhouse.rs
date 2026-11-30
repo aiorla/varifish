@@ -415,7 +415,7 @@ impl Position<Crazyhouse> {
 
         self.game_ply += 1;
         st.rule50 += 1;
-        st.plies_from_null += 1;
+        st.rep_window += 1;
 
         let Dirties {
             dirty_piece: dp,
@@ -484,9 +484,10 @@ impl Position<Crazyhouse> {
         st.piece_placement = pack_pieces(&self.board);
 
         // In Crazyhouse captures and drops are reversible via pocket cycles,
-        // so scan repetitions back through `plies_from_null`.
+        // so scan repetitions back through `rep_window`, which only a null move
+        // resets.
         st.repetition = 0;
-        let end = st.plies_from_null;
+        let end = st.rep_window;
         if end >= 4 {
             let n = self.states.len();
             let mut i = 4;

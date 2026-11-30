@@ -44,7 +44,7 @@ use crate::nnue::feature_transformer::{
 };
 use crate::nnue::features::pp_3wide::Pp3Wide;
 use crate::nnue::network::{
-    LAYER_STACK_TABLE_HASH, read_hash, read_header, read_layer_stack_table_n,
+    LAYER_STACK_TABLE_HASH, NnueEvalTrace, read_hash, read_header, read_layer_stack_table_n,
     write_layer_stack_table_n,
 };
 use crate::nnue::nnz_helper::NnzInfo;
@@ -585,9 +585,7 @@ impl FinnyEntry {
     }
 }
 
-impl Caches for AntichessCaches {
-    type Network = AntichessNetwork;
-
+impl Caches<AntichessNetwork> for AntichessCaches {
     fn new(network: Option<&AntichessNetwork>) -> LargePageBox<AntichessCaches> {
         // SAFETY: zero bytes make valid entries; cleared below when network is Some.
         let mut caches = unsafe { LargePageBox::<AntichessCaches>::zeroed() };
@@ -769,13 +767,9 @@ impl AntichessAccumulators {
 
         // Compute active threats + pawn pairs and add onto the cached PSQ sum.
         let mut threats = ActiveThreatList::new();
-        let mut board = [NO_PIECE; SQUARE_NB];
-        for sq in occupied {
-            board[sq.idx()] = pos.piece_on(sq);
-        }
         append_active_threats_and_pairs_from_board(
             perspective,
-            &board,
+            pos.piece_array(),
             occupied,
             [pos.pieces_cpt(WHITE, PAWN), pos.pieces_cpt(BLACK, PAWN)],
             &mut threats,
@@ -796,7 +790,7 @@ impl Accumulators<Antichess> for AntichessAccumulators {
         Self::new_stack()
     }
 
-    fn reset(&mut self, _network: Option<&AntichessNetwork>) {
+    fn reset(&mut self) {
         self.reset_root();
     }
 
@@ -885,13 +879,6 @@ fn add_threats_onto_psq(
     }
 }
 
-/// Evaluation by each stored layer stack of an Antichess network, for `eval`.
-pub struct AntichessEvalTrace {
-    pub positional: [Value; LAYER_STACKS],
-    pub correct_bucket: usize,
-    pub layer_stacks: usize,
-}
-
 /// Antichess's dedicated SFNNv20 network.
 pub struct AntichessNetwork {
     pub(crate) feature_transformer: AntichessFeatureTransformer,
@@ -902,10 +889,9 @@ pub struct AntichessNetwork {
 }
 
 impl AntichessNetwork {
-    pub const HASH_VALUE: u32 = AntichessFeatureTransformer::get_hash_value()
+    pub const HASH: u32 = AntichessFeatureTransformer::get_hash_value()
         ^ NetworkArchitecture::get_hash_value()
         ^ LAYER_STACK_TABLE_HASH;
-    pub const HASH: u32 = Self::HASH_VALUE;
 
     /// A network of zeros with `stored_stacks` stored layer stacks, for tests.
     pub fn zeroed_with_stacks(stored_stacks: usize) -> LargePageBox<AntichessNetwork> {
@@ -959,7 +945,7 @@ impl AntichessNetwork {
         pos: &Position<Antichess>,
         accumulators: &mut AntichessAccumulators,
         caches: &mut AntichessCaches,
-    ) -> AntichessEvalTrace {
+    ) -> NnueEvalTrace<LAYER_STACKS> {
         let stm = pos.side_to_move();
         accumulators.evaluate_perspective(&self.feature_transformer, pos, caches, WHITE);
         accumulators.evaluate_perspective(&self.feature_transformer, pos, caches, BLACK);
@@ -986,7 +972,7 @@ impl AntichessNetwork {
             *slot = self.network[i].propagate(features, &nnz_info) / OUTPUT_SCALE;
         }
         let correct_bucket = self.layer_stack_index[pos_raw_layer_stack(pos)] as usize;
-        AntichessEvalTrace {
+        NnueEvalTrace {
             positional,
             correct_bucket,
             layer_stacks: self.stored_layer_stacks,
@@ -1004,11 +990,12 @@ impl NetworkFile for AntichessNetwork {
     fn read(bytes: &[u8]) -> Option<(LargePageBox<Self>, Vec<u8>)> {
         let mut reader = Reader::new(bytes);
         let (hash, description) = read_header(&mut reader)?;
-        if hash != Self::HASH_VALUE {
+        if hash != Self::HASH {
             return None;
         }
 
-        let mut network = Self::zeroed_with_stacks(1);
+        // SAFETY: all network parameters are integers, overwritten below.
+        let mut network = unsafe { LargePageBox::<AntichessNetwork>::zeroed() };
         let net = &mut *network;
         let stored = read_layer_stack_table_n(
             &mut reader,
@@ -1038,7 +1025,7 @@ impl NetworkFile for AntichessNetwork {
     fn write(&self, description: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         write_u32(&mut out, VERSION);
-        write_u32(&mut out, Self::HASH_VALUE);
+        write_u32(&mut out, Self::HASH);
         write_u32(&mut out, description.len() as u32);
         out.extend_from_slice(description);
 
@@ -1063,18 +1050,14 @@ impl NetworkFile for AntichessNetwork {
         "Antichess Threats+PP_3Wide+Psq SFNNv20 "
     }
 
-    fn download_url() -> String {
-        format!(
-            "https://github.com/aiorla/varifish/releases/download/networks/{}",
-            Self::DEFAULT_NAME
-        )
-    }
-
     fn size_and_dimensions(&self) -> String {
-        let mib = size_of::<Self>() as f64 / (1024.0 * 1024.0);
+        let size = (size_of::<AntichessFeatureTransformer>()
+            + self.stored_layer_stacks * size_of::<NetworkArchitecture>())
+            / (1024 * 1024);
+        let stacks = self.stored_layer_stacks;
         format!(
-            "({mib:.2} MiB, ({THREAT_AND_PAIR_DIMENSIONS} + {PSQ_DIMENSIONS}, {L1}, {L2}, {L3}, 1), {} stacks)",
-            self.stored_layer_stacks
+            "({size}MiB, ({} + {PSQ_DIMENSIONS}, {L1}, {L2}, {L3}, 1) x {stacks})",
+            THREAT_AND_PAIR_DIMENSIONS
         )
     }
 }
@@ -1093,7 +1076,7 @@ mod tests {
         assert_eq!(loaded.write(b"antichess-test"), bytes);
 
         // Must not parse as chess, Three-check, or Crazyhouse.
-        assert!(crate::nnue::network::Network::read(&bytes).is_none());
+        assert!(<crate::nnue::network::Network>::read(&bytes).is_none());
         assert!(crate::nnue::threecheck::ThreeCheckNetwork::read(&bytes).is_none());
         assert!(crate::nnue::crazyhouse::CrazyhouseNetwork::read(&bytes).is_none());
     }
@@ -1168,7 +1151,7 @@ mod tests {
 
         for &fen in &starts {
             let mut pos = Position::<Antichess>::from_fen(fen, false).unwrap();
-            inc_acc.reset(Some(&loaded));
+            inc_acc.reset();
 
             for _ in 0..40 {
                 // Compare full accumulation vectors (both perspectives) against fresh refresh.
@@ -1286,7 +1269,7 @@ mod tests {
 
         for &fen in &starts {
             let mut pos = Position::<Antichess>::from_fen(fen, false).unwrap();
-            acc.reset(Some(&net));
+            acc.reset();
             let mut line: Vec<Move> = Vec::new();
 
             for _ in 0..4000 {

@@ -47,9 +47,13 @@ players reach on Lichess:
 | Three-check | Fairy-Stockfish | 8 s + 0.08 s | 1,000 | +183.7 [+168.6, +199.5] |
 | Crazyhouse | Fairy-Stockfish | 8 s + 0.08 s | 1,000 | +96.6 [+82.4, +111.0] |
 | Antichess | Fairy-Stockfish | 8 s + 0.08 s | 1,000 | +53.6 [+42.6, +64.6] |
+| Chess | Stockfish | 8 s + 0.08 s | 1,000 | −5.9 [−13.0, +1.2] |
 
-Atomic's games were played by varifish 0.2.0, the others by 0.3.0, against
-Atomic-Stockfish's master at 63238876 and Fairy-Stockfish's at 52838835.
+Atomic's games were played by varifish 0.2.0, chess's by 0.4.0, the others
+by 0.3.0, against Atomic-Stockfish's master at 63238876, Stockfish's at
+6d8ba951 (on the same network) and Fairy-Stockfish's at 52838835. Chess
+has no such book, so its games start from fishtest's UHO_Lichess_4852_v1
+openings.
 
 In chess, varifish plays the same moves as Stockfish, at 96% to 99% of its
 speed.
@@ -63,25 +67,33 @@ Download the archive for your computer from the
 
 | Computer | Archive |
 | --- | --- |
-| Windows or Linux on Intel or AMD | The fastest your processor runs (see below) |
-| Mac with Apple silicon | `apple-silicon` |
-| Linux on 64-bit ARM | `armv8-dotprod`, or `armv8` on older processors |
+| Windows on Intel or AMD | `windows-x86-64` |
+| Linux on Intel or AMD | `linux-x86-64` |
+| Linux on 64-bit ARM | `linux-arm64` |
+| Mac with Apple silicon | `macos-apple-silicon` |
 
-> [!TIP]
-> On Intel and AMD, the builds from fastest to most compatible are
-> `x86-64-avx512icl`, `x86-64-vnni512`, `x86-64-avx512`, `x86-64-bmi2`,
-> `x86-64-avx2`, `x86-64-sse41-popcnt` and `x86-64`, which runs on any.
-> Most computers from the last ten years run `x86-64-avx2`.
+The program finds what your processor can do and runs the fastest build it
+has for it, from `x86-64` to `x86-64-avx512icl` on Intel and AMD, and
+`armv8` or `armv8-dotprod` on ARM, as Stockfish's do.
 
 On Linux, varifish needs Ubuntu 22.04, Debian 12 or newer (glibc 2.34).
 
+Each variant, chess included, plays with a network of its own, which is not
+in the archive: download the ones you need from the
+[networks release](https://github.com/aiorla/varifish/releases/tag/networks)
+and save them next to the program.
+
 ### Playing chess
 
-Add varifish to any GUI that takes UCI engines, such as
-[En Croissant](https://encroissant.org),
-[Cute Chess](https://github.com/cutechess/cutechess),
-[Nibbler](https://github.com/rooklift/nibbler) or
-[Arena](http://www.playwitharena.de). Its network is built in.
+1. Download `chess-684d0e60e71d.nnue` from the
+   [networks release](https://github.com/aiorla/varifish/releases/tag/networks)
+   and save it next to the program. It is Stockfish's network
+   `nn-684d0e60e71d.nnue`, unchanged.
+2. Add varifish to any GUI that takes UCI engines, such as
+   [En Croissant](https://encroissant.org),
+   [Cute Chess](https://github.com/cutechess/cutechess),
+   [Nibbler](https://github.com/rooklift/nibbler) or
+   [Arena](http://www.playwitharena.de).
 
 ### Playing Atomic
 
@@ -101,7 +113,7 @@ Add varifish to any GUI that takes UCI engines, such as
    `UCI_Variant` to `3check`.
 
 Without its network, varifish plays Three-check far weaker, with chess's
-network, and says so when it starts to search. Its FENs count the checks each side has still to
+network if that one is there, and says so when it starts to search. Its FENs count the checks each side has still to
 give after the en passant square, as Lichess's do (`3+3` at the start), or the
 checks given at the end, as XBoard's do (`+0+0`).
 
@@ -140,23 +152,27 @@ varifish takes Stockfish's UCI commands and options. The main ones:
 | `Hash` | 16 | The memory for the search, in MB. |
 | `MultiPV` | 1 | The number of best lines to show. |
 | `UCI_Variant` | `chess` | `chess`, `atomic`, `3check`, `crazyhouse` or `antichess`. |
-| `EvalFile` | the built-in network | Another network, such as a variant's in another folder. |
+| `EvalFile` | empty | Another network, or a variant's in another folder. Empty, each variant's own, next to the program. |
 | `SyzygyPath` | empty | Syzygy tablebases: `.rtbw`/`.rtbz` for chess, `.atbw`/`.atbz` for Atomic, which [Lichess offers](https://tablebase.lichess.ovh/tables/atomic/); none for Three-check, Crazyhouse or Antichess yet. |
 
-A command given on the command line runs on its own, as in `./varifish bench`.
+A command given on the command line runs on its own, as in `./varifish bench`,
+which needs chess's network next to the program.
 
 ## Building from source
 
 With `make`, `curl` and [Rust](https://rustup.rs):
 
 ```sh
-make build
-./varifish bench
+make build chess-net
+printf 'setoption name EvalFile value nets/chess-684d0e60e71d.nnue\nbench\nquit\n' | ./varifish
 ```
 
-`make build` builds for this computer and downloads the chess network into
-the program; `make help` lists the other builds, `ARCH=wasm32` for web pages
-among them ([web/varifish.js](web/varifish.js) runs it). `cargo test` runs
+`make build` builds for this computer, and `make chess-net` downloads chess's
+network into `nets/` (`make net` downloads every variant's, and `make
+atomic-net`, `3check-net`, `crazyhouse-net` and `antichess-net` one each);
+`make help` lists the other builds, among them `ARCH=x86-64-universal` and
+`ARCH=arm64-universal`, which the releases build, and `ARCH=wasm32` for web
+pages ([web/varifish.js](web/varifish.js) runs it). `cargo test` runs
 the tests.
 
 ## Acknowledgements
@@ -174,7 +190,7 @@ the tests.
 - [Leela Chess Zero](https://storage.lczero.org/files/training_data), whose
   data, under the
   [Open Database License](https://opendatacommons.org/licenses/odbl/odbl-10.txt),
-  trained Stockfish's chess network, which varifish builds in.
+  trained Stockfish's chess network, which varifish plays chess with.
 
 ## License
 
@@ -185,7 +201,8 @@ license and the source code, or where to find it, and share your changes
 under the same license. As a translation of Stockfish and Atomic-Stockfish,
 its authors include theirs ([AUTHORS](AUTHORS)).
 
-The variants' networks are varifish's own, under the same license. Atomic's
+Chess's network is Stockfish's, under Stockfish's license, the same. The
+other variants' networks are varifish's own, under the same license. Atomic's
 was trained on games that varifish played against itself, their positions
 scored by its searches with a network fine-tuned from Atomic-Stockfish's;
 Three-check's, Crazyhouse's and Antichess's on games that Fairy-Stockfish

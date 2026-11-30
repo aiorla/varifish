@@ -13,7 +13,7 @@ use crate::types::*;
 use crate::variant::Variant;
 
 /// Which legal moves to generate. Atomic's CAPTURES and QUIETS are legal in
-/// check too, for its move picker, which has no evasion stage.
+/// check too.
 pub type GenType = u8;
 
 /// Captures and queen promotions
@@ -239,8 +239,8 @@ fn generate_pawn_moves<const US: u8, const T: GenType, V: Variant>(
     let pawns_on_7 = pos.pieces_cpt(us, PAWN) & t_rank7_bb;
     let pawns_not_on_7 = pos.pieces_cpt(us, PAWN) & !t_rank7_bb;
     let pushable = !pinned | file_bb(ksq.file());
-    let can_capture_left = !pinned | antidiag_bb(ksq);
-    let can_capture_right = !pinned | diag_bb(ksq);
+    let can_capture_left = !pinned | antidiag_mask_bb(ksq);
+    let can_capture_right = !pinned | diag_mask_bb(ksq);
 
     // Single and double pawn pushes, no promotions
     if T != CAPTURES {
@@ -290,8 +290,7 @@ fn generate_pawn_moves<const US: u8, const T: GenType, V: Variant>(
 
         let ep_sq = pos.ep_square();
 
-        // An en passant capture cannot resolve a discovered check.
-        if ep_sq != Square::NONE && !(T == EVASIONS && target.has(ep_sq + up)) {
+        if ep_sq != Square::NONE {
             debug_assert!(ep_sq.rank() == relative_rank(us, RANK_6));
 
             let b1 = pawns_not_on_7

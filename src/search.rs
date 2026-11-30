@@ -14,8 +14,10 @@
 //! the frame's ply, and the continuation histories that its stack entries
 //! point to are indices into the tables that hold them.
 //!
-//! Atomic searches its nodes with Atomic-Stockfish's search, in `atomic`,
-//! and shares the iterative deepening with chess where they agree.
+//! Every variant searches its nodes here. What a variant's rules or its own
+//! tested ideas change is a branch on its constant (`V::ATOMIC`,
+//! `V::ANTICHESS`...), which the compiler resolves for each variant's copy
+//! of the search; Atomic's parameters and rules are in `atomic`.
 
 use std::collections::HashMap;
 use std::ops::{Index, IndexMut};
@@ -59,7 +61,7 @@ const ROOT: NodeType = 2;
 #[inline(always)]
 fn lmr_divisor(depth: i32) -> i32 {
     let d = depth.min(16);
-    3000 + 7 * (d - 8) * (d - 8)
+    2989 + 6 * (d - 9) * (d - 8)
 }
 
 const NODES_LIMIT_OUTPUT: u64 = 10_000_000;
@@ -95,43 +97,6 @@ fn reductions_table(scale: i32) -> [i32; MOVE_LIST_SIZE] {
     }
     table
 }
-
-/// The constants with which iterative deepening decides, after each
-/// iteration, whether to search another.
-struct TimeConstants {
-    /// The falling eval's base, and its weights of the drops of the best
-    /// value from the last search's average score and from the iteration's
-    /// four before
-    falling_eval: (f64, f64, f64),
-    falling_eval_range: (f64, f64),
-    /// The time reduction's line over the iterations since the best move
-    /// last changed, as interpolate()'s (x0, x1, y0, y1), and its range
-    time_reduction: (f64, f64, f64, f64),
-    time_reduction_range: (f64, f64),
-    /// The reduction's base and divisor
-    reduction: (f64, f64),
-    /// The best move instability's base and weight of its changes
-    best_move_instability: (f64, f64),
-    /// The high best move effort's line over the root move's share of the
-    /// nodes, in hundred thousandths, and its range
-    high_best_move_effort: (i64, i64, f64, f64),
-    high_best_move_effort_range: (f64, f64),
-    /// The time, in milliseconds, at most spent on a single legal move
-    single_move_time: f64,
-}
-
-/// Stockfish's
-const CHESS_TIME: TimeConstants = TimeConstants {
-    falling_eval: (11.48, 2.30, 1.1),
-    falling_eval_range: (0.576, 1.728),
-    time_reduction: (4.96, 18.79, 0.639, 1.712),
-    time_reduction_range: (0.629, 1.544),
-    reduction: (1.468, 2.284),
-    best_move_instability: (1.077, 2.229),
-    high_best_move_effort: (75800, 104510, 0.969, 0.714),
-    high_best_move_effort_range: (0.693, 0.838),
-    single_move_time: 500.0,
-};
 
 /// Add correctionHistory value to raw staticEval and guarantee evaluation
 /// does not hit the tablebase range.
@@ -1218,11 +1183,7 @@ impl<V: Variant> Worker<V> {
             stack: SearchStack([Stack::default(); 256]),
             pv_table: PvTable([PVMoves::default(); 256]),
             scratch: V::Dirties::default(),
-            reductions: reductions_table(if V::ATOMIC {
-                atomic::LMR_LOG_SCALE
-            } else {
-                2872
-            }),
+            reductions: reductions_table(2872),
         })
     }
 
@@ -1242,15 +1203,8 @@ impl<V: Variant> Worker<V> {
     /// Every thread of the pool clears at once, and none searches meanwhile:
     /// each writes its share of the shared histories by plain stores.
     pub unsafe fn clear(&mut self, sh: &SharedState) {
-        // Atomic's values are Atomic-Stockfish's
-        let (capture, correction, pawn, continuation) = if V::ATOMIC {
-            (-712, -7, -1297, -533)
-        } else {
-            (-742, -5, -1338, -586)
-        };
-
         self.hist.main_history.fill(-5);
-        self.hist.capture_history.fill(capture);
+        self.hist.capture_history.fill(-731);
 
         // Each thread clears its part of the dynamically-sized shared
         // histories. The constant-size continuation history is initialized
@@ -1258,21 +1212,19 @@ impl<V: Variant> Worker<V> {
         // SAFETY: by the caller, no other thread reads or writes this
         // thread's share, nor thread 0's continuation history.
         unsafe {
-            sh.histories.correction_history.clear_range(
-                correction,
-                self.thread_idx,
-                self.num_threads,
-            );
+            sh.histories
+                .correction_history
+                .clear_range(-5, self.thread_idx, self.num_threads);
             sh.histories
                 .pawn_history
-                .clear_range(pawn, self.thread_idx, self.num_threads);
+                .clear_range(-1292, self.thread_idx, self.num_threads);
 
             if self.thread_idx == 0 {
-                sh.histories.continuation_history.fill_shared(continuation);
+                sh.histories.continuation_history.fill_shared(-553);
             }
         }
 
-        self.tt_move_history.set(0);
+        self.tt_move_history.set(-40);
 
         self.hist.continuation_correction_history.fill(5);
 
@@ -1284,8 +1236,7 @@ impl<V: Variant> Worker<V> {
     /// from the root position and, on the main thread, outputs the
     /// "bestmove".
     pub fn start_searching(&mut self, sh: &Arc<SharedState>) {
-        self.accumulator_stack
-            .reset(V::eval_file(&sh.networks).network());
+        self.accumulator_stack.reset();
 
         // The root position is searched outside the worker.
         let mut pos = std::mem::take(&mut self.root_pos);
@@ -1305,7 +1256,7 @@ impl<V: Variant> Worker<V> {
         let us = pos.side_to_move();
         {
             let manager = self.manager.as_deref_mut().expect("the main thread");
-            manager.tm.init::<V>(
+            manager.tm.init(
                 &mut self.limits,
                 us,
                 pos.game_ply(),
@@ -1583,16 +1534,12 @@ impl<V: Variant> Worker<V> {
         let mut fail_high_recovery = 0;
         let mut uci_pv_sent = false;
 
-        // Atomic's values here and below are Atomic-Stockfish's
-        self.hist
-            .low_ply_history
-            .fill(if V::ATOMIC { 99 } else { 102 });
+        self.hist.low_ply_history.fill(105);
 
         // Both colors' entries, through one slice: indexed through the box,
         // each store reloads its pointer, and the loop is not vectorized.
-        let main_history_keep = if V::ATOMIC { 785 } else { 729 };
         for entry in self.hist.main_history.as_flattened_mut() {
-            entry.set(entry.get() * main_history_keep / 1024);
+            entry.set(entry.get() * 720 / 1024);
         }
 
         // Iterative deepening loop until requested to stop or the target
@@ -1653,10 +1600,9 @@ impl<V: Variant> Worker<V> {
                 self.sel_depth = 0;
 
                 // Reset aspiration window starting size
-                let mean_squared_div = if V::ATOMIC { 10994 } else { 10193 };
                 delta = 5
                     + (self.thread_idx % 8) as i32
-                    + self.root_moves[pv_idx].mean_squared_score.abs() / mean_squared_div;
+                    + self.root_moves[pv_idx].mean_squared_score.abs() / 11172;
                 let avg = self.root_moves[pv_idx].average_score;
                 alpha = (avg - delta).max(-VALUE_INFINITE);
                 beta = (avg + delta).min(VALUE_INFINITE);
@@ -1680,7 +1626,8 @@ impl<V: Variant> Worker<V> {
                         - fail_high_recovery
                         - 3 * (search_again_counter + 1) / 4)
                         .max(1);
-                    let best_value = V::search_root(self, sh, pos, alpha, beta, adjusted_depth);
+                    let best_value =
+                        self.search::<ROOT>(sh, pos, ROOT_SS, alpha, beta, adjusted_depth, false);
 
                     // Bring the best move to the front. It is critical that
                     // sorting is done with a stable algorithm because all
@@ -1728,8 +1675,7 @@ impl<V: Variant> Worker<V> {
                         break;
                     }
 
-                    let growth = if V::ATOMIC { 45 } else { 47 };
-                    delta += growth * delta / 128;
+                    delta += 49 * delta / 128;
 
                     debug_assert!(alpha >= -VALUE_INFINITE && beta <= VALUE_INFINITE);
                 }
@@ -1910,38 +1856,33 @@ impl<V: Variant> Worker<V> {
                 let stop_score = self.root_moves[multi_pv - 1].score >= mate_in(3)
                     || self.root_moves[0].score == mated_in(2);
                 let manager = self.main_manager();
-                let tc = if V::ATOMIC {
-                    &atomic::TIME
-                } else {
-                    &CHESS_TIME
-                };
 
-                let (base, average_weight, iter_weight) = tc.falling_eval;
                 let falling_eval = mul_add(
-                    iter_weight,
+                    1.1,
                     f64::from(manager.iter_value[iter_idx] - best_score),
                     mul_add(
-                        average_weight,
+                        2.30,
                         f64::from(manager.best_previous_average_score - best_score),
-                        base,
+                        11.48,
                     ),
                 ) / 100.0;
-                let (lo, hi) = tc.falling_eval_range;
-                let falling_eval = clamp_f64(falling_eval, lo, hi);
+                let falling_eval = clamp_f64(falling_eval, 0.576, 1.728);
 
                 // If the bestMove is stable over several iterations, reduce
                 // time accordingly
-                let (x0, x1, y0, y1) = tc.time_reduction;
-                let (lo, hi) = tc.time_reduction_range;
                 time_reduction = clamp_f64(
-                    interpolate(f64::from(root_depth - last_best_move_depth), x0, x1, y0, y1),
-                    lo,
-                    hi,
+                    interpolate(
+                        f64::from(root_depth - last_best_move_depth),
+                        4.96,
+                        18.79,
+                        0.639,
+                        1.712,
+                    ),
+                    0.629,
+                    1.544,
                 );
-
-                let (base, divisor) = tc.reduction;
                 let reduction =
-                    (base + manager.previous_time_reduction) / (divisor * time_reduction);
+                    (1.468 + manager.previous_time_reduction) / (2.284 * time_reduction);
 
                 // Age out and update PV variability metric
                 tot_best_move_changes /= 2.0;
@@ -1950,14 +1891,14 @@ impl<V: Variant> Worker<V> {
                     counters.best_move_changes.store(0, Relaxed);
                 }
 
-                let (base, weight) = tc.best_move_instability;
                 let best_move_instability =
-                    base + weight * tot_best_move_changes / num_threads as f64;
+                    1.077 + 2.229 * tot_best_move_changes / num_threads as f64;
 
-                let (x0, x1, y0, y1) = tc.high_best_move_effort;
-                let (lo, hi) = tc.high_best_move_effort_range;
-                let high_best_move_effort =
-                    clamp_f64(interpolate_i64(nodes_effort as i64, x0, x1, y0, y1), lo, hi);
+                let high_best_move_effort = clamp_f64(
+                    interpolate_i64(nodes_effort as i64, 75800, 104510, 0.969, 0.714),
+                    0.693,
+                    0.838,
+                );
 
                 let mut total_time = manager.tm.optimum() as f64
                     * falling_eval
@@ -1967,7 +1908,7 @@ impl<V: Variant> Worker<V> {
 
                 if single_move {
                     // Cap used time for a better viewer experience
-                    total_time = min_f64(tc.single_move_time * npmsec as f64, total_time);
+                    total_time = min_f64(500.0 * npmsec as f64, total_time);
                 }
 
                 let elapsed_time = manager.tm.elapsed(|| manager.nodes_searched());
@@ -2197,6 +2138,17 @@ impl<V: Variant> Worker<V> {
         }
 
         if !root_node {
+            // In Atomic a side whose king has exploded has lost, and one that
+            // has exploded the other king has won.
+            if V::ATOMIC {
+                if !pos.has_king(us) {
+                    return mated_in(ply);
+                }
+                if !pos.has_king(!us) {
+                    return mate_in(ply);
+                }
+            }
+
             // Step 2. Check for aborted search or immediate draw
             if sh.stop.load(Relaxed) || pos.is_draw(ply) || ply >= MAX_PLY {
                 return if ply >= MAX_PLY && !self.stack[ss].in_check {
@@ -2231,6 +2183,17 @@ impl<V: Variant> Worker<V> {
                 if check_mv != Move::none() {
                     if pv_node {
                         self.pv_table.update(ply, check_mv, false);
+                    }
+                    return mate_in(ply + 1);
+                }
+            }
+
+            // In Atomic a side that can explode the other king wins at once.
+            if V::ATOMIC {
+                let win = pos.atomic_winning_capture();
+                if win != Move::none() {
+                    if pv_node {
+                        self.pv_table.update(ply, win, false);
                     }
                     return mate_in(ply + 1);
                 }
@@ -2380,7 +2343,7 @@ impl<V: Variant> Worker<V> {
                 if tt_data.mv != Move::none() && tt_data.value >= beta {
                     // Bonus for a quiet ttMove that fails high
                     if !tt_capture {
-                        self.update_quiet_histories(sh, pos, ss, tt_data.mv, 131 * depth);
+                        self.update_quiet_histories(sh, pos, ss, tt_data.mv, 142 * depth);
                     }
 
                     // Extra penalty for early quiet moves of the previous ply
@@ -2393,7 +2356,7 @@ impl<V: Variant> Worker<V> {
                             ss - 1,
                             pos.piece_on(prev_sq),
                             prev_sq,
-                            -2210,
+                            -2240,
                         );
                     }
                 }
@@ -2517,17 +2480,17 @@ impl<V: Variant> Worker<V> {
             // Use static evaluation difference to improve quiet move ordering
             if prev_move.is_ok() && !self.stack[ss - 1].in_check && !prior_capture {
                 let eval_diff = (-(self.stack[ss - 1].static_eval + self.stack[ss].static_eval))
-                    .clamp(-189, 194)
+                    .clamp(-191, 177)
                     + 60;
                 self.hist.main_history[(!us).idx()][prev_move.raw() as usize]
-                    .update(eval_diff * 11);
+                    .update(eval_diff * 10);
                 if !tt_hit
                     && pos.piece_on(prev_sq).type_of() != PAWN
                     && prev_move.type_of() != PROMOTION
                     && !(V::ANTICHESS && prev_move.is_king_promotion())
                 {
                     sh.histories.pawn_entry(pos)[pos.piece_on(prev_sq).idx()][prev_sq.idx()]
-                        .update(eval_diff * 13);
+                        .update(eval_diff * 14);
                 }
             }
 
@@ -2536,13 +2499,19 @@ impl<V: Variant> Worker<V> {
             // Step 8. Razoring
             // If eval is really low, skip search entirely and return the
             // qsearch value
-            if !antichess_forcing && all_node && eval < alpha - 342 * depth && !self.seek_mate {
+            if !antichess_forcing
+                && all_node
+                && eval < alpha - atomic::futility_scaled::<V>(339 * depth)
+                && !self.seek_mate
+            {
                 return self.qsearch::<NON_PV>(sh, pos, ss, alpha, beta);
             }
 
             // Step 9. Futility pruning: child node
             // The depth condition is important for mate finding. It should
-            // NOT be tuned.
+            // NOT be tuned. In Atomic a blast check is a check: the static
+            // evaluation does not bound a node where every continuation can
+            // be answered by exploding our king.
             if !antichess_forcing
                 && !self.stack[ss].tt_pv
                 && depth < if self.seek_mate { 6 } else { 19 }
@@ -2550,17 +2519,19 @@ impl<V: Variant> Worker<V> {
                 && (tt_data.mv == Move::none() || tt_capture)
                 && !is_loss(beta)
                 && !is_win(eval)
+                && !(V::ATOMIC && pos.atomic_under_blast_threat())
             {
-                let mut futility_mult = (45 + depth * 4).min(85);
+                let mut futility_mult = (45 + depth * 4).min(87);
                 futility_mult -= 20 * (!self.stack[ss].tt_hit) as i32;
+                futility_mult = atomic::futility_scaled::<V>(futility_mult);
 
                 let futility_margin = futility_mult * depth
-                    - (2789 * improving as i32 + 335 * opponent_worsening as i32) * futility_mult
+                    - (2790 * improving as i32 + 316 * opponent_worsening as i32) * futility_mult
                         / 1024
-                    + correction_value.abs() / 198435;
+                    + correction_value.abs() / 187260;
 
                 if eval - futility_margin >= beta {
-                    return (661 * beta + 363 * eval) / 1024;
+                    return (702 * beta + 322 * eval) / 1024;
                 }
             }
 
@@ -2569,18 +2540,18 @@ impl<V: Variant> Worker<V> {
             if !antichess_forcing
                 && cut_node
                 && self.stack[ss].static_eval + 50 * self.stack[ss].prior_nmp_fail_high
-                    >= beta - 13 * depth - 47 * improving as i32 + 365
+                    >= beta - 13 * depth - 46 * improving as i32 + 390
                 && excluded_move == Move::none()
                 && (pos.non_pawn_material(us) != 0 || (V::CRAZYHOUSE && pos.has_hand(us)))
                 && ply >= self.nmp_min_ply
-                && beta >= -2000
+                && beta >= -2028
             {
                 debug_assert!(self.stack[ss - 1].current_move != Move::null());
 
                 // Null move dynamic reduction based on depth
                 // Odd threads reduce one ply less
                 let mut r =
-                    7 + depth / 3 + ((self.stack[ss].static_eval - beta) / 256).clamp(0, ply / 2)
+                    7 + depth / 3 + ((self.stack[ss].static_eval - beta) / 261).clamp(0, ply / 2)
                         - (self.thread_idx & 1) as i32;
                 r -= self.seek_mate as i32 * r / 2;
                 self.do_null_move(pos, ss);
@@ -2635,7 +2606,7 @@ impl<V: Variant> Worker<V> {
             // If we have a good enough capture (or queen promotion) and a
             // reduced search returns a value much above beta, we can
             // (almost) safely prune the previous move.
-            let prob_cut_beta = beta + 241 - 64 * improving as i32;
+            let prob_cut_beta = beta + 242 - 66 * improving as i32;
             if !V::ANTICHESS
                 && depth >= 3
                 && !is_decisive(beta)
@@ -2716,7 +2687,7 @@ impl<V: Variant> Worker<V> {
         // moves_loop: When in check, search starts here
 
         // Step 13. A small ProbCut idea
-        let prob_cut_beta = beta + 428;
+        let prob_cut_beta = beta + 404;
         if (tt_data.bound & BOUND_LOWER) != 0
             && tt_data.depth >= depth - 4
             && tt_data.value >= prob_cut_beta
@@ -2808,13 +2779,13 @@ impl<V: Variant> Worker<V> {
 
             // Decrease reduction for PvNodes
             if pv_node {
-                r -= 512;
+                r -= 532;
             }
 
             // Increase reduction for ttPv nodes
             // (*Scaler) Larger values scale well.
             if self.stack[ss].tt_pv {
-                r += 929;
+                r += 958;
             }
 
             // In Antichess a move to a square the other side attacks obliges
@@ -2849,12 +2820,15 @@ impl<V: Variant> Worker<V> {
                         .get();
 
                         // Futility pruning for captures
-                        if !gives_check && lmr_depth < 8 {
+                        if !gives_check
+                            && lmr_depth < 8
+                            && (!V::ATOMIC || atomic::capture_futility_eligible(pos, mv))
+                        {
                             let futility_value = self.stack[ss].static_eval
                                 + 234
-                                + 247 * lmr_depth
+                                + 238 * lmr_depth
                                 + captured_piece.value()
-                                + 134 * capt_hist / 1024;
+                                + 117 * capt_hist / 1024;
 
                             if futility_value <= alpha {
                                 continue;
@@ -2864,7 +2838,7 @@ impl<V: Variant> Worker<V> {
                         // SEE based pruning for captures and checks.
                         // Avoid pruning sacrifices of our last piece for
                         // stalemate.
-                        let margin = 177 * depth + capt_hist * 34 / 1024;
+                        let margin = 173 * depth + capt_hist * 33 / 1024;
                         if (alpha >= VALUE_DRAW || pos.non_pawn_material(us) != moved_piece.value())
                             && !pos.see_ge(mv, -margin)
                         {
@@ -2872,12 +2846,16 @@ impl<V: Variant> Worker<V> {
                         }
                     }
                 } else if !antichess_obliges_capture && (!self.stack[ss].follow_pv || !pv_node) {
-                    let mut history = cont_hist[0][moved_piece.idx()][mv.to_sq().idx()].get()
-                        + cont_hist[1][moved_piece.idx()][mv.to_sq().idx()].get()
-                        + sh.histories.pawn_entry(pos)[moved_piece.idx()][mv.to_sq().idx()].get();
+                    let mut history = (961
+                        * cont_hist[0][moved_piece.idx()][mv.to_sq().idx()].get()
+                        + 923 * cont_hist[1][moved_piece.idx()][mv.to_sq().idx()].get()
+                        + 1012
+                            * sh.histories.pawn_entry(pos)[moved_piece.idx()][mv.to_sq().idx()]
+                                .get())
+                        / 1024;
 
                     // Continuation history based pruning
-                    if history < -4136 * depth {
+                    if history < -4346 * depth {
                         continue;
                     }
 
@@ -2887,9 +2865,11 @@ impl<V: Variant> Worker<V> {
                     lmr_depth += history / lmr_divisor(depth);
 
                     let futility_value = self.stack[ss].static_eval
-                        + 119 * lmr_depth
-                        + 90 * (self.stack[ss].static_eval > alpha) as i32
-                        + 164;
+                        + atomic::futility_scaled::<V>(
+                            112 * lmr_depth
+                                + 86 * (self.stack[ss].static_eval > alpha) as i32
+                                + 152,
+                        );
 
                     // Futility pruning: parent node
                     // (*Scaler): Generally, more frequent futility pruning
@@ -2904,7 +2884,7 @@ impl<V: Variant> Worker<V> {
                     lmr_depth = lmr_depth.max(0);
 
                     // Prune moves with negative SEE
-                    if !V::ANTICHESS && !pos.see_ge(mv, -23 * lmr_depth * lmr_depth) {
+                    if !V::ANTICHESS && !pos.see_ge(mv, -25 * lmr_depth * lmr_depth) {
                         continue;
                     }
                 }
@@ -2935,7 +2915,8 @@ impl<V: Variant> Worker<V> {
                 && !self.seek_mate
             {
                 let singular_beta = tt_data.value
-                    - (59 + 66 * (self.stack[ss].tt_pv && !pv_node) as i32) * depth / 63;
+                    - (947 * depth + 970 * (self.stack[ss].tt_pv && !pv_node) as i32 * depth)
+                        / 1024;
                 let singular_depth = new_depth / 2;
 
                 self.stack[ss].excluded_move = mv;
@@ -2951,16 +2932,16 @@ impl<V: Variant> Worker<V> {
                 self.stack[ss].excluded_move = Move::none();
 
                 if value < singular_beta {
-                    let corr_val_adj = correction_value.abs() / 198368;
-                    let double_margin = -2 + 204 * pv_node as i32
-                        - 152 * !tt_capture as i32
+                    let corr_val_adj = correction_value.abs() / 201447;
+                    let double_margin = -2 + 191 * pv_node as i32
+                        - 161 * !tt_capture as i32
                         - corr_val_adj
-                        - 1175 * self.tt_move_history.get() / 114178
-                        - (ply > self.root_depth) as i32 * 38;
-                    let triple_margin = 70 + 279 * pv_node as i32 - 188 * !tt_capture as i32
-                        + 81 * self.stack[ss].tt_pv as i32
+                        - 383 * self.tt_move_history.get() / 32768
+                        - (ply > self.root_depth) as i32 * 37;
+                    let triple_margin = 70 + 267 * pv_node as i32 - 198 * !tt_capture as i32
+                        + 79 * self.stack[ss].tt_pv as i32
                         - corr_val_adj
-                        - (ply > self.root_depth) as i32 * 43;
+                        - (ply > self.root_depth) as i32 * 42;
 
                     extension = 1
                         + (value < singular_beta - double_margin) as i32
@@ -2976,12 +2957,12 @@ impl<V: Variant> Worker<V> {
                 // moves fail high), and we can prune the whole subtree by
                 // returning a softbound.
                 else if value >= beta && !is_decisive(value) {
-                    self.tt_move_history.update(-421 - 110 * depth);
+                    self.tt_move_history.update(-396 - 102 * depth);
 
                     if !self.stack[ss].in_check && value > self.stack[ss].static_eval {
-                        let bonus = ((value - self.stack[ss].static_eval) * 664 / 1024)
+                        let bonus = ((value - self.stack[ss].static_eval) * 704 / 1024)
                             .clamp(-CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-                        self.update_correction_history(sh, pos, ss, bonus);
+                        self.update_correction_history(sh, pos, ss, 1098 * bonus / 1024);
                     }
 
                     return value;
@@ -3018,63 +2999,65 @@ impl<V: Variant> Worker<V> {
 
             // Decrease reduction for PvNodes (*Scaler)
             if self.stack[ss].tt_pv {
-                r -= 3023
-                    + pv_node as i32 * 1004
-                    + (tt_data.value > alpha) as i32 * 885
-                    + (tt_data.depth >= depth) as i32 * (816 + cut_node as i32 * 940);
+                r -= 3188
+                    + pv_node as i32 * 986
+                    + (is_valid(tt_data.value) && tt_data.value > alpha) as i32 * 889
+                    + (tt_data.depth >= depth) as i32 * (834 + cut_node as i32 * 933);
             }
 
             // Base reduction offset to compensate for other tweaks
-            r += 697;
+            r += 696;
 
-            r -= move_count * 65;
-            r -= correction_value.abs() / 26310;
+            r -= move_count * 70;
+            r -= correction_value.abs() / 25622;
 
             // Increase reduction for cut nodes
             if cut_node {
-                r += 4026 + 933 * (tt_data.mv == Move::none()) as i32;
+                r += 4267 + 1031 * (tt_data.mv == Move::none()) as i32;
             }
 
             // Increase reduction if ttMove is a capture
             if tt_capture {
-                r += 1079;
+                r += 1057;
             }
 
             // Increase reduction if next ply has a lot of fail high
             if self.stack[ss + 1].cutoff_cnt > 1 {
-                r += 264
-                    + 1095 * (self.stack[ss + 1].cutoff_cnt > 2) as i32
-                    + 1138 * all_node as i32;
+                r += 257
+                    + 1061 * (self.stack[ss + 1].cutoff_cnt > 2) as i32
+                    + 1154 * all_node as i32;
             }
             // For first picked move (ttMove) reduce reduction
             else if mv == tt_data.mv {
-                r -= 2179;
+                r -= 1909;
             }
 
             if capture {
                 let captured = pos.captured_piece();
-                self.stack[ss].stat_score = 873 * captured.value() / 128
-                    + self.hist.capture_history[moved_piece.idx()][mv.to_sq().idx()]
-                        [captured.type_of().idx()]
-                    .get();
+                self.stack[ss].stat_score = (973 * captured.value()
+                    + 124
+                        * self.hist.capture_history[moved_piece.idx()][mv.to_sq().idx()]
+                            [captured.type_of().idx()]
+                        .get())
+                    / 128;
             } else {
-                self.stack[ss].stat_score = (2252
+                self.stack[ss].stat_score = (2236
                     * self.hist.main_history[us.idx()][mv.raw() as usize].get()
-                    + 1126 * cont_hist[0][moved_piece.idx()][mv.to_sq().idx()].get()
-                    + 1093 * cont_hist[1][moved_piece.idx()][mv.to_sq().idx()].get())
+                    + 1160 * cont_hist[0][moved_piece.idx()][mv.to_sq().idx()].get()
+                    + 1082 * cont_hist[1][moved_piece.idx()][mv.to_sq().idx()].get())
                     / 1024;
             }
 
             // Decrease/increase reduction for moves with a good/bad history
-            r -= self.stack[ss].stat_score * 439 / 4096;
+            r -= self.stack[ss].stat_score * 429 / 4096;
 
             if !capture && !is_decisive(alpha) {
-                r += 3 * (alpha - eval).clamp(-64, 96);
+                r += 3 * atomic::futility_unscaled::<V>(alpha - eval).clamp(-64, 96);
             }
 
             // Scale up reductions for expected ALL nodes
             if all_node {
-                r += r * 276 / (256 * depth + 268);
+                r += r * 268 / (256 * depth + 286);
             }
 
             // When seeking a mate, reduce non-checking moves more and
@@ -3105,7 +3088,7 @@ impl<V: Variant> Worker<V> {
                     // Adjust full-depth search based on LMR results - if the
                     // result was good enough search deeper, if it was bad
                     // enough search shallower.
-                    let do_deeper_search = d < new_depth && value > best_value + 53;
+                    let do_deeper_search = d < new_depth && value > best_value + 58;
                     let do_shallower_search = value < best_value + 8;
 
                     new_depth += do_deeper_search as i32 - do_shallower_search as i32;
@@ -3123,14 +3106,14 @@ impl<V: Variant> Worker<V> {
                     }
 
                     // Post LMR continuation history updates
-                    self.update_continuation_histories(sh, ss, moved_piece, mv.to_sq(), 1334);
+                    self.update_continuation_histories(sh, ss, moved_piece, mv.to_sq(), 1305);
                 }
             }
             // Step 19. Full-depth search when LMR is skipped
             else if !pv_node || move_count > 1 {
                 // Increase reduction if ttMove is not present
                 if tt_data.mv == Move::none() {
-                    r += 1127;
+                    r += 1244;
                 }
 
                 // If expected reduction is high, we reduce search depth here
@@ -3140,7 +3123,7 @@ impl<V: Variant> Worker<V> {
                     ss + 1,
                     -(alpha + 1),
                     -alpha,
-                    new_depth - (r > 5234) as i32 - (r > 5487 && new_depth > 2) as i32,
+                    new_depth - (r > 5114) as i32 - (r > 5309 && new_depth > 2) as i32,
                     !cut_node,
                 );
             }
@@ -3152,14 +3135,15 @@ impl<V: Variant> Worker<V> {
                 child_pv = true;
                 self.pv_table[ply].clear();
 
-                // Extend move from transposition table if we are about to
-                // dive into qsearch. Decisive score handling improves mate
-                // finding and retrograde analysis.
-                if mv == tt_data.mv
-                    && ((is_valid(tt_data.value)
-                        && is_decisive(tt_data.value)
-                        && tt_data.depth > 0)
-                        || tt_data.depth > 1)
+                // Extend 1-move PVs and moves from transposition table if we
+                // are about to dive into qsearch. Decisive score handling
+                // improves mate finding and retrograde analysis.
+                if (root_node && self.root_depth >= 2)
+                    || (mv == tt_data.mv
+                        && ((is_valid(tt_data.value)
+                            && is_decisive(tt_data.value)
+                            && tt_data.depth > 0)
+                            || tt_data.depth > 1))
                 {
                     new_depth = new_depth.max(1);
                 }
@@ -3310,8 +3294,8 @@ impl<V: Variant> Worker<V> {
             }
         }
 
-        // Step 23. Check for mate and stalemate, otherwise update
-        // bestmove/countermove stats
+        // Step 23. Check for mate and stalemate, otherwise update best move
+        // and history stats
 
         debug_assert!(
             move_count != 0
@@ -3355,56 +3339,56 @@ impl<V: Variant> Worker<V> {
             );
             if !pv_node {
                 self.tt_move_history
-                    .update(if best_move == tt_data.mv { 918 } else { -747 });
+                    .update(if best_move == tt_data.mv { 948 } else { -786 });
             }
         }
-        // Bonus for prior quiet countermove that caused the fail low
+        // Bonus for the prior quiet move that caused the fail low
         else if !prior_capture && prev_sq != Square::NONE {
-            let mut bonus_scale = -241;
-            bonus_scale -= self.stack[ss - 1].stat_score / 98;
-            bonus_scale += (59 * depth).min(420);
-            bonus_scale += 186 * (self.stack[ss - 1].move_count > 9) as i32;
-            bonus_scale += 142
-                * (!self.stack[ss].in_check && best_value <= self.stack[ss].static_eval - 106)
+            let mut bonus_scale = -235;
+            bonus_scale -= self.stack[ss - 1].stat_score / 109;
+            bonus_scale += (59 * depth).min(431);
+            bonus_scale += 200 * (self.stack[ss - 1].move_count > 8) as i32;
+            bonus_scale += 152
+                * (!self.stack[ss].in_check && best_value <= self.stack[ss].static_eval - 111)
                     as i32;
-            bonus_scale += 159
+            bonus_scale += 153
                 * (!self.stack[ss - 1].in_check
-                    && best_value <= -self.stack[ss - 1].static_eval - 68) as i32;
+                    && best_value <= -self.stack[ss - 1].static_eval - 64) as i32;
 
             bonus_scale = bonus_scale.max(0);
 
             // scaledBonus ranges from 0 to roughly 2.3M, overflows happen for
             // multipliers larger than 900
-            let scaled_bonus = (150 * depth - 85).min(1337) * bonus_scale;
+            let scaled_bonus = (148 * depth - 83).min(1217) * bonus_scale;
 
             self.update_continuation_histories(
                 sh,
                 ss - 1,
                 pos.piece_on(prev_sq),
                 prev_sq,
-                scaled_bonus * 263 / 16384,
+                scaled_bonus * 286 / 16384,
             );
 
             self.hist.main_history[(!us).idx()][prev_move.raw() as usize]
-                .update(scaled_bonus * 215 / 32768);
+                .update(scaled_bonus * 212 / 32768);
 
             if pos.piece_on(prev_sq).type_of() != PAWN
                 && prev_move.type_of() != PROMOTION
                 && !(V::ANTICHESS && prev_move.is_king_promotion())
             {
                 sh.histories.pawn_entry(pos)[pos.piece_on(prev_sq).idx()][prev_sq.idx()]
-                    .update(scaled_bonus * 324 / 8192);
+                    .update(scaled_bonus * 329 / 8192);
             }
         }
-        // Bonus for prior capture countermove that caused the fail low
+        // Bonus for the prior capture that caused the fail low
         else if prev_sq != Square::NONE {
             debug_assert!(prior_capture);
 
             let captured_piece = pos.captured_piece();
             debug_assert!(captured_piece != NO_PIECE);
-            self.hist.capture_history[pos.piece_on(prev_sq).idx()][prev_sq.idx()]
-                [captured_piece.type_of().idx()]
-            .update(892);
+            let pc = self.prior_piece(pos, ss);
+            self.hist.capture_history[pc.idx()][prev_sq.idx()][captured_piece.type_of().idx()]
+                .update(847);
         }
 
         if pv_node {
@@ -3452,10 +3436,10 @@ impl<V: Variant> Worker<V> {
         {
             let bonus = ((best_value - self.stack[ss].static_eval)
                 * depth
-                * if best_move != Move::none() { 12 } else { 18 }
+                * if best_move != Move::none() { 12 } else { 19 }
                 / 128)
                 .clamp(-CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-            self.update_correction_history(sh, pos, ss, 1061 * bonus / 1024);
+            self.update_correction_history(sh, pos, ss, 1057 * bonus / 1024);
         }
 
         // The search is now complete
@@ -3520,6 +3504,15 @@ impl<V: Variant> Worker<V> {
             self.pv_table[ply - 1].clear();
         }
 
+        // In Crazyhouse most nodes are quiescence nodes (drops keep captures
+        // and checks coming), so they count towards the clock check too, or
+        // 512 main nodes can take tens of milliseconds.
+        if V::CRAZYHOUSE
+            && let Some(manager) = self.manager.as_deref_mut()
+        {
+            manager.check_time(&self.limits, sh);
+        }
+
         let mut best_move = Move::none();
         self.stack[ss].in_check = pos.checkers().any();
         let mut move_count = 0;
@@ -3528,6 +3521,18 @@ impl<V: Variant> Worker<V> {
         // 0)
         if pv_node && self.sel_depth < ply + 1 {
             self.sel_depth = ply + 1;
+        }
+
+        // In Atomic a side whose king has exploded has lost, and one that has
+        // exploded the other king has won.
+        if V::ATOMIC {
+            let us = pos.side_to_move();
+            if !pos.has_king(us) {
+                return mated_in(ply);
+            }
+            if !pos.has_king(!us) {
+                return mate_in(ply);
+            }
         }
 
         // Step 2. Check for an immediate draw or maximum ply reached
@@ -3546,6 +3551,17 @@ impl<V: Variant> Worker<V> {
             if check_mv != Move::none() {
                 if pv_node && mate_in(ply + 1) > alpha {
                     self.pv_table.update(ply, check_mv, false);
+                }
+                return mate_in(ply + 1);
+            }
+        }
+
+        // In Atomic a side that can explode the other king wins at once.
+        if V::ATOMIC {
+            let win = pos.atomic_winning_capture();
+            if win != Move::none() {
+                if pv_node {
+                    self.pv_table.update(ply, win, false);
                 }
                 return mate_in(ply + 1);
             }
@@ -3586,6 +3602,11 @@ impl<V: Variant> Worker<V> {
         };
         let pv_hit = tt_hit && tt_data.is_pv;
 
+        // In Atomic a cutoff or standing pat could hide a stalemate, which a
+        // legal TT move proves at no cost that the position is not.
+        let atomic_tt_move_is_legal =
+            V::ATOMIC && tt_data.mv != Move::none() && pos.legal(tt_data.mv);
+
         // At non-PV nodes we check for an early TT cutoff
         if !pv_node
             && tt_data.depth >= DEPTH_QS
@@ -3598,6 +3619,13 @@ impl<V: Variant> Worker<V> {
                 })
                 != 0
         {
+            if V::ATOMIC
+                && !self.stack[ss].in_check
+                && !atomic_tt_move_is_legal
+                && !pos.atomic_has_legal_move()
+            {
+                return VALUE_DRAW;
+            }
             return tt_data.value;
         }
 
@@ -3643,8 +3671,13 @@ impl<V: Variant> Worker<V> {
 
             // Stand pat. Return immediately if static value is at least beta
             if best_value >= beta {
+                // In Atomic standing pat must not hide a stalemate.
+                if V::ATOMIC && !atomic_tt_move_is_legal && !pos.atomic_has_legal_move() {
+                    return VALUE_DRAW;
+                }
+
                 debug_assert!(!is_decisive(best_value));
-                best_value = (441 * best_value + 583 * beta) / 1024;
+                best_value = (478 * best_value + 546 * beta) / 1024;
 
                 if !self.stack[ss].tt_hit {
                     tt_writer.write(
@@ -3665,7 +3698,7 @@ impl<V: Variant> Worker<V> {
                 alpha = best_value;
             }
 
-            futility_base = self.stack[ss].static_eval + 306;
+            futility_base = self.stack[ss].static_eval + 316;
         }
 
         if !V::ANTICHESS || antichess_search {
@@ -3716,7 +3749,7 @@ impl<V: Variant> Worker<V> {
                     if !gives_check
                         && mv.to_sq() != prev_sq
                         && !is_loss(futility_base)
-                        && mv.type_of() != PROMOTION
+                        && (!V::ATOMIC || atomic::capture_futility_eligible(pos, mv))
                     {
                         if move_count > 2 {
                             continue;
@@ -3797,19 +3830,24 @@ impl<V: Variant> Worker<V> {
                 return mated_in(ply); // Plies to mate from the root
             }
 
-            // Only check for stalemate under specific conditions
+            // Only check for stalemate under specific conditions; Atomic,
+            // where no capture searched does not mean none was legal, checks
+            // for a legal quiet move.
             let us = pos.side_to_move();
-            if (pawn_single_push_bb(us, pos.pieces_cpt(us, PAWN)) & !pos.pieces()).is_empty()
-                && pos.non_pawn_material(us) == 0
-                && pos.captured_piece().type_of() >= KNIGHT
-                && MoveList::new::<ALL>(pos).is_empty()
-            {
+            if if V::ATOMIC {
+                !pos.atomic_has_legal_quiet()
+            } else {
+                (pawn_single_push_bb(us, pos.pieces_cpt(us, PAWN)) & !pos.pieces()).is_empty()
+                    && pos.non_pawn_material(us) == 0
+                    && pos.captured_piece().type_of() >= KNIGHT
+                    && MoveList::new::<ALL>(pos).is_empty()
+            } {
                 best_value = VALUE_DRAW;
             }
         }
 
         if !is_decisive(best_value) && best_value > beta {
-            best_value = (462 * best_value + 562 * beta) / 1024;
+            best_value = (482 * best_value + 542 * beta) / 1024;
         }
 
         // Step 10. Save gathered info in transposition table. The static
@@ -3839,7 +3877,7 @@ impl<V: Variant> Worker<V> {
     fn reduction(&self, i: bool, d: Depth, mn: i32) -> i32 {
         let reduction_scale = self.reductions[d as usize & (MOVE_LIST_SIZE - 1)]
             * self.reductions[mn as usize & (MOVE_LIST_SIZE - 1)];
-        reduction_scale + (!i) as i32 * reduction_scale * 197 / 512 + 948
+        reduction_scale + (!i) as i32 * reduction_scale * 193 / 512 + 961
     }
 
     /// Evaluate the current position of the game tree, from the point of
@@ -3873,7 +3911,7 @@ impl<V: Variant> Worker<V> {
     fn correction_value(&self, sh: &SharedState, pos: &Position<V>, ss: usize) -> i32 {
         let m = self.stack[ss - 1].current_move;
         let shared = &sh.histories;
-        let pcv = shared.pawn_correction_entry(pos).pawn.get();
+        let pcv = shared.pawn_correction_entry(pos).pawn[pos.pieces_pt(QUEEN).any() as usize].get();
         let micv = shared.minor_piece_correction_entry(pos).minor.get();
         let wnpcv = shared
             .nonpawn_correction_entry(pos, WHITE)
@@ -3885,15 +3923,15 @@ impl<V: Variant> Worker<V> {
             .get();
         let cntcv = if m.is_ok() {
             let to = m.to_sq();
-            let pc = pos.piece_on(to);
-            7885 * (self.continuation_correction(ss - 2, pc, to).get()
-                + self.continuation_correction(ss - 4, pc, to).get())
-                + 6307 * self.continuation_correction(ss - 6, pc, to).get()
+            let pc = self.prior_piece(pos, ss);
+            8335 * self.continuation_correction(ss - 2, pc, to).get()
+                + 8337 * self.continuation_correction(ss - 4, pc, to).get()
+                + 6237 * self.continuation_correction(ss - 6, pc, to).get()
         } else {
-            80695
+            76511
         };
 
-        13806 * pcv + 9512 * micv + 11615 * (wnpcv + bnpcv) + cntcv
+        14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv
     }
 
     fn update_correction_history(
@@ -3905,14 +3943,14 @@ impl<V: Variant> Worker<V> {
     ) {
         let m = self.stack[ss - 1].current_move;
 
-        const NON_PAWN_WEIGHT: i32 = 186;
+        const NON_PAWN_WEIGHT: i32 = 179;
         let shared = &sh.histories;
 
-        shared.pawn_correction_entry(pos).pawn.update(bonus);
+        shared.pawn_correction_entry(pos).pawn[pos.pieces_pt(QUEEN).any() as usize].update(bonus);
         shared
             .minor_piece_correction_entry(pos)
             .minor
-            .update(bonus * 150 / 128);
+            .update(bonus * 144 / 128);
         shared
             .nonpawn_correction_entry(pos, WHITE)
             .non_pawn_white
@@ -3924,8 +3962,8 @@ impl<V: Variant> Worker<V> {
 
         if m.is_ok() {
             let to = m.to_sq();
-            let pc = pos.piece_on(to);
-            for (i, weight) in [(2, 130), (4, 70), (6, 35)] {
+            let pc = self.prior_piece(pos, ss);
+            for (i, weight) in [(2, 124), (4, 70), (6, 32)] {
                 let index = self.stack[ss - i].continuation_correction_history as usize;
                 self.hist.continuation_correction_history[index & (PIECE_NB * SQUARE_NB - 1)]
                     [pc.idx()][to.idx()]
@@ -3941,7 +3979,7 @@ impl<V: Variant> Worker<V> {
         if pos.capture_stage(mv) || pos.rule50_count() < 10 {
             return false;
         }
-        if pos.state().plies_from_null < 6 || ply_of(ss) < 20 {
+        if pos.state().rep_window < 6 || ply_of(ss) < 20 {
             return false;
         }
         if V::CRAZYHOUSE && (mv.is_drop() || self.stack[ss - 2].current_move.is_drop()) {
@@ -3967,9 +4005,9 @@ impl<V: Variant> Worker<V> {
     ) {
         let moved_piece = pos.moved_piece(best_move);
 
-        let mut bonus = (133 * depth - 81).min(1487)
-            + 364 * (best_move == tt_move) as i32
-            + self.stack[ss - 1].stat_score / 28;
+        let mut bonus = (133 * depth - 85).min(1379)
+            + 378 * (best_move == tt_move) as i32
+            + 38 * self.stack[ss - 1].stat_score / 1024;
         let malus = (968 * depth - 235).min(2244);
 
         // Stockfish multiplies in unsigned 64-bit arithmetic, which amounts
@@ -3978,12 +4016,12 @@ impl<V: Variant> Worker<V> {
         bonus += (i64::from(bonus) * searched).div_euclid(256) as i32;
 
         if !pos.capture_stage(best_move) {
-            self.update_quiet_histories(sh, pos, ss, best_move, bonus * 899 / 1024);
+            self.update_quiet_histories(sh, pos, ss, best_move, bonus * 903 / 1024);
 
             // Decrease stats for all non-best quiet moves
-            let mut actual_malus = malus * 1159 / 1024;
+            let mut actual_malus = malus * 1168 / 1024;
             for &mv in quiets_searched {
-                actual_malus = actual_malus * 921 / 1024;
+                actual_malus = actual_malus * 922 / 1024;
                 self.update_quiet_histories(sh, pos, ss, mv, -actual_malus);
             }
         } else {
@@ -3991,7 +4029,7 @@ impl<V: Variant> Worker<V> {
             let captured_piece = pos.piece_on(best_move.to_sq()).type_of();
             self.hist.capture_history[moved_piece.idx()][best_move.to_sq().idx()]
                 [captured_piece.idx()]
-            .update(bonus * 1427 / 1024);
+            .update(bonus * 1423 / 1024);
         }
 
         // Extra penalty for a quiet early move that was not a TT move in
@@ -4005,7 +4043,7 @@ impl<V: Variant> Worker<V> {
                 ss - 1,
                 pos.piece_on(prev_sq),
                 prev_sq,
-                -malus * 713 / 1024,
+                -malus * 704 / 1024,
             );
         }
 
@@ -4014,7 +4052,7 @@ impl<V: Variant> Worker<V> {
             let moved_piece = pos.moved_piece(mv);
             let captured_piece = pos.piece_on(mv.to_sq()).type_of();
             self.hist.capture_history[moved_piece.idx()][mv.to_sq().idx()][captured_piece.idx()]
-                .update(-malus * 1489 / 1024);
+                .update(-malus * 1380 / 1024);
         }
     }
 
@@ -4029,10 +4067,10 @@ impl<V: Variant> Worker<V> {
         bonus: i32,
     ) {
         const CONTHIST_BONUSES: [(usize, i32); 5] =
-            [(1, 520), (2, 390), (3, 145), (4, 251), (6, 209)];
+            [(1, 511), (2, 345), (3, 151), (4, 257), (6, 203)];
 
         // Multipliers for positive history consistency
-        const CMHC_MULTIPLIERS: [i32; 6] = [94, 103, 110, 106, 119, 126];
+        const CMHC_MULTIPLIERS: [i32; 6] = [95, 98, 113, 108, 123, 119];
         let mut positive_count = 0;
 
         for (i, weight) in CONTHIST_BONUSES {
@@ -4051,10 +4089,14 @@ impl<V: Variant> Worker<V> {
                 }
 
                 let multiplier = CMHC_MULTIPLIERS[positive_count];
-                history_entry.update(
+                // In 64 bits for Atomic: in the 32 that Stockfish computes it
+                // in, it overflows in Atomic's long searches.
+                let scaled = if V::ATOMIC {
+                    (i64::from(bonus) * i64::from(weight * multiplier) / 65536) as i32
+                } else {
                     bonus.wrapping_mul(weight).wrapping_mul(multiplier) / 65536
-                        + 73 * (i < 2) as i32,
-                );
+                };
+                history_entry.update(scaled + 73 * (i < 2) as i32);
             }
         }
     }
@@ -4074,7 +4116,7 @@ impl<V: Variant> Worker<V> {
 
         let ply = ply_of(ss);
         if (ply as usize) < LOW_PLY_HISTORY_SIZE {
-            self.hist.low_ply_history[ply as usize][mv.raw() as usize].update(bonus * 712 / 1024);
+            self.hist.low_ply_history[ply as usize][mv.raw() as usize].update(bonus * 734 / 1024);
         }
 
         self.update_continuation_histories(
@@ -4082,25 +4124,11 @@ impl<V: Variant> Worker<V> {
             ss,
             pos.moved_piece(mv),
             mv.to_sq(),
-            bonus * 750 / 1024,
+            bonus * 795 / 1024,
         );
 
         sh.histories.pawn_entry(pos)[pos.moved_piece(mv).idx()][mv.to_sq().idx()]
-            .update(bonus * if bonus > -4 { 1104 } else { 459 } / 1024);
-    }
-}
-
-impl<V: Variant> Worker<V> {
-    /// Searches the root to `depth` in the window (alpha, beta).
-    pub(crate) fn chess_search_root(
-        &mut self,
-        sh: &SharedState,
-        pos: &mut Position<V>,
-        alpha: Value,
-        beta: Value,
-        depth: Depth,
-    ) -> Value {
-        self.search::<ROOT>(sh, pos, ROOT_SS, alpha, beta, depth, false)
+            .update(bonus * if bonus > -5 { 1056 } else { 423 } / 1024);
     }
 }
 

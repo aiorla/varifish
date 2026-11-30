@@ -1,8 +1,9 @@
 //! Which 4-byte chunks of the transformed features are not zero, recorded as
 //! the feature transformer writes them, so that the first layer reads only
-//! those: a list of their indices with AVX-512, a bitset with SSE2 to AVX2,
-//! NEON and WebAssembly's SIMD. The portable layer reads every chunk and
-//! records nothing.
+//! those: a list of their indices with AVX-512, a bitset with SSSE3 to AVX2,
+//! NEON and WebAssembly's SIMD. Nothing is recorded with SSE2 alone, whose
+//! layer finds the non-zero pairs of inputs itself, as in Stockfish, nor for
+//! the portable layer, which reads every input.
 //!
 //! A translation into Rust, modified for varifish in 2026, of Stockfish's
 //! `nnue/nnz_helper.h`: Stockfish, a UCI chess playing engine derived from
@@ -20,7 +21,7 @@ use std::arch::x86_64::*;
 #[cfg(use_avx512)]
 use std::mem::MaybeUninit;
 
-#[cfg(any(sparse_input, test))]
+#[cfg(any(record_nnz, test))]
 use super::architecture::L1;
 #[cfg(vector)]
 use super::simd::VecT;
@@ -176,18 +177,18 @@ impl Drop for NnzCursor<'_> {
     }
 }
 
-#[cfg(all(sparse_input, not(use_avx512)))]
+#[cfg(all(record_nnz, not(use_avx512)))]
 pub struct NnzInfo {
     // A bit per 4-byte chunk
     bitset: [u8; L1.div_ceil(32)],
 }
 
-#[cfg(all(sparse_input, not(use_avx512)))]
+#[cfg(all(record_nnz, not(use_avx512)))]
 pub struct NnzCursor<'a> {
     out: &'a mut [u8],
 }
 
-#[cfg(all(sparse_input, not(use_avx512)))]
+#[cfg(all(record_nnz, not(use_avx512)))]
 impl NnzInfo {
     #[inline(always)]
     pub fn new() -> NnzInfo {
@@ -209,7 +210,7 @@ impl NnzInfo {
     }
 }
 
-#[cfg(all(sparse_input, not(use_avx512)))]
+#[cfg(all(record_nnz, not(use_avx512)))]
 impl NnzCursor<'_> {
     #[inline(always)]
     pub fn record2(&mut self, neurons1: VecT, neurons2: VecT) {
@@ -246,7 +247,7 @@ impl NnzCursor<'_> {
             self.out[1] = vec_nnz(neurons2) as u8;
             self.advance(2);
         }
-        #[cfg(all(use_sse2, not(use_avx2)))]
+        #[cfg(all(use_ssse3, not(use_avx2)))]
         {
             use super::simd::vec_nnz;
 
@@ -263,15 +264,34 @@ impl NnzCursor<'_> {
     }
 }
 
-#[cfg(not(sparse_input))]
-pub struct NnzInfo;
+#[cfg(not(record_nnz))]
+pub struct NnzInfo {}
 
-#[cfg(not(sparse_input))]
+#[cfg(not(record_nnz))]
 impl NnzInfo {
     #[inline(always)]
     pub fn new() -> NnzInfo {
-        NnzInfo
+        NnzInfo {}
     }
+}
+
+/// With SSE2 alone, as in Stockfish, the first layer finds the non-zero
+/// pairs of its input itself, and the feature transformer records nothing.
+#[cfg(all(vector, not(record_nnz)))]
+pub struct NnzCursor;
+
+#[cfg(all(vector, not(record_nnz)))]
+impl NnzInfo {
+    #[inline(always)]
+    pub fn make_cursor(&mut self, _perspective: usize) -> NnzCursor {
+        NnzCursor
+    }
+}
+
+#[cfg(all(vector, not(record_nnz)))]
+impl NnzCursor {
+    #[inline(always)]
+    pub fn record2(&mut self, _neurons1: VecT, _neurons2: VecT) {}
 }
 
 impl Default for NnzInfo {

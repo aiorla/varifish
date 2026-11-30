@@ -1,14 +1,10 @@
 //! Names the SIMD instructions the build targets with cfgs, after the defines
 //! Stockfish's Makefile passes for each ARCH and, for WebAssembly, the ones
-//! its compiler adds, and points the environment variable
-//! `VARIFISH_EMBEDDED_NETWORK` at the network for the binary to embed: the
-//! default network in nets/, where `make net` downloads it, or an empty file
-//! when it is not there or the target is WebAssembly, whose pages fetch it
-//! instead.
+//! its compiler adds. The build embeds no network: every variant's, chess's
+//! included, is read from a file at run time.
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
 
 fn main() {
     let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
@@ -72,19 +68,18 @@ fn main() {
         ("use_neon_dotprod", use_neon_dotprod),
         ("use_simd128", use_simd128),
         ("use_relaxed_simd", use_relaxed_simd),
-        // Derived as in Stockfish's simd.h, affine_transform.h and
-        // affine_transform_sparse_input.h, where WebAssembly's SIMD takes the
-        // paths of SSSE3's: `sparse_input` is their condition for reading
-        // only the non-zero chunks of the first layer's input, which SSE2
-        // alone reads too here, though not in Stockfish. Without a dot
-        // product of bytes, SSSE3's or relaxed SIMD's, `widening_dot` widens
-        // that layer's inputs and weights to 16 bits.
+        // Derived as in Stockfish's simd.h, nnz_helper.h, affine_transform.h
+        // and affine_transform_sparse_input.h, where WebAssembly's SIMD takes
+        // the paths of SSSE3's: `sparse_input` is their condition for reading
+        // only the non-zero inputs of the first layer, in chunks of four that
+        // the feature transformer records where `record_nnz` holds, in pairs
+        // the layer finds itself with SSE2 alone. Without a dot product of
+        // bytes, SSSE3's or relaxed SIMD's, `widening_dot` widens that
+        // layer's inputs and weights to 16 bits on WebAssembly.
         ("vector", use_sse2 || use_neon || use_simd128),
         ("sparse_input", use_sse2 || use_neon || use_simd128),
-        (
-            "widening_dot",
-            (use_sse2 && !use_ssse3) || (use_simd128 && !use_relaxed_simd),
-        ),
+        ("record_nnz", use_ssse3 || use_neon || use_simd128),
+        ("widening_dot", use_simd128 && !use_relaxed_simd),
         ("use_pair_activations", use_avx2),
         ("use_paired_widening_add", use_ssse3),
         (
@@ -99,35 +94,7 @@ fn main() {
         }
     }
 
-    // The default network is named in src/evaluate.rs, as Stockfish names it
-    // in evaluate.h for its Makefile.
-    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let source = fs::read_to_string(root.join("src/evaluate.rs")).unwrap();
-    let name = source
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("pub const EVAL_FILE_DEFAULT_NAME: &str = \"")?
-                .strip_suffix("\";")
-        })
-        .expect("src/evaluate.rs names the default network");
-
-    // Watching the directory rather than the file notices when it appears.
-    let nets = root.join("nets");
-    let network = nets.join(name);
-    let embedded = if network.is_file() && arch != "wasm32" {
-        network
-    } else {
-        let empty = PathBuf::from(env::var("OUT_DIR").unwrap()).join("no-network");
-        fs::write(&empty, b"").unwrap();
-        empty
-    };
     println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rerun-if-changed=src/evaluate.rs");
-    println!("cargo::rerun-if-changed={}", nets.display());
-    println!(
-        "cargo::rustc-env=VARIFISH_EMBEDDED_NETWORK={}",
-        embedded.display()
-    );
 }
 
 /// Whether this machine is an AMD Excavator, Zen 1 or Zen 2 (families 21

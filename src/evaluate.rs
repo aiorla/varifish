@@ -1,6 +1,6 @@
 //! The evaluation of chess positions: the network's, scaled by the material
-//! and the moves without progress, and its trace for `eval`. Atomic's is in
-//! `atomic`.
+//! and the moves without progress, and its trace for `eval`. Atomic,
+//! Three-check, Crazyhouse and Antichess live in their submodules.
 //!
 //! A translation into Rust, modified for varifish in 2026, of Stockfish's
 //! `evaluate.h` and `evaluate.cpp`: Stockfish, a UCI chess playing engine
@@ -15,23 +15,20 @@ pub mod threecheck;
 
 use std::fmt::Write;
 
+use crate::nnue::Caches;
 use crate::nnue::accumulator::{AccumulatorCaches, AccumulatorStack};
-use crate::nnue::network::Network;
+use crate::nnue::eval_file::{Networks, UseNnue};
+use crate::nnue::misc::{format_trace, trace as chess_trace};
+use crate::nnue::network::{Network, NnueEvalTrace};
 use crate::position::Position;
 use crate::types::*;
 use crate::uci::to_cp;
 use crate::variant::Variant;
 
-// The default net name MUST follow the format nn-[SHA256 first 12 digits].nnue
-// for the build process to work: build.rs and the Makefile read it from this
-// line, which must stay as it is.
-pub const EVAL_FILE_DEFAULT_NAME: &str = "nn-bddd9d57eb87.nnue";
-
-fn simple_eval<V: Variant>(pos: &Position<V>) -> i32 {
-    let c = pos.side_to_move();
-    PAWN_VALUE * (pos.count(c, PAWN) - pos.count(!c, PAWN)) + pos.non_pawn_material(c)
-        - pos.non_pawn_material(!c)
-}
+/// The network varifish's chess evaluates with by default, Stockfish's
+/// nn-684d0e60e71d.nnue, unchanged and not embedded; named `chess-` and the
+/// start of its SHA-256, as the other variants' networks are
+pub const EVAL_FILE_DEFAULT_NAME: &str = "chess-684d0e60e71d.nnue";
 
 /// The evaluation of a position not in check, from the side to move's
 /// point of view, whose state the stack's latest state holds.
@@ -48,22 +45,9 @@ pub fn evaluate(
 
 /// Applies material and rule50 scaling to the raw NNUE eval
 pub(crate) fn scale_evaluation<V: Variant>(nnue: Value, pos: &Position<V>) -> Value {
-    let se = simple_eval(pos);
+    let mut v = nnue;
 
-    // Normalize the raw evaluations to [-1024, 1024] to measure their
-    // correlation.
-    let se_norm = (se * 1024) / (se.abs() + 1024);
-    let nnue_norm = (nnue * 1024) / (nnue.abs() + 1024);
-    // When NNUE and material agree (positive correlation), the position is
-    // straightforward; otherwise (negative correlation) it involves complex
-    // compensation. In a representative sample, correl averages -1 or so,
-    // i.e. it is well-centered in [-2048, 2048].
-    let correl = (se_norm * nnue_norm) / 512;
-
-    // When winning, we boost easy positions, and vice versa
-    let mut v = nnue + nnue * correl / 65536;
-
-    // Scale the combined evaluation by total material
+    // Scale the evaluation by total material
     let material = 521 * pos.count_both(PAWN) + pos.non_pawn_material_total();
     v += (i64::from(material) * i64::from(v) / 90649) as i32;
 
@@ -77,6 +61,137 @@ pub(crate) fn scale_evaluation<V: Variant>(nnue: Value, pos: &Position<V>) -> Va
     v.clamp(VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1)
 }
 
+/// Evaluates a variant position using its dedicated network when loaded, or
+/// else bootstrapping from chess's network plus `bootstrap_bonus(pos)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_with_chess_bootstrap<V, N, F, B>(
+    dedicated: Option<&N>,
+    networks: &Networks,
+    pos: &Position<V>,
+    accumulators: &mut AccumulatorStack,
+    caches: &mut AccumulatorCaches,
+    use_nnue: UseNnue,
+    eval_dedicated: F,
+    bootstrap_bonus: B,
+) -> Value
+where
+    V: Variant,
+    F: FnOnce(&N, &Position<V>, &mut AccumulatorStack, &mut AccumulatorCaches) -> Value,
+    B: FnOnce(&Position<V>) -> Value,
+{
+    if let Some(network) = dedicated {
+        let nnue = eval_dedicated(network, pos, accumulators, caches);
+        if use_nnue == UseNnue::Pure {
+            return nnue.clamp(VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1);
+        }
+        return scale_evaluation(nnue, pos);
+    }
+
+    let chess_net = networks
+        .chess
+        .network()
+        .expect("searches verify that a dedicated or chess network is loaded");
+    let nnue = chess_net.evaluate(pos, accumulators, caches);
+    let base = if use_nnue == UseNnue::Pure {
+        nnue
+    } else {
+        scale_evaluation(nnue, pos)
+    };
+    (base + bootstrap_bonus(pos)).clamp(VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1)
+}
+
+/// Formats `eval` trace output for a variant with a dedicated network or
+/// chess-network bootstrap plus a bonus line.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trace_with_chess_bootstrap<V, N, const S: usize, Fe, Ft, B>(
+    dedicated: Option<&N>,
+    networks: &Networks,
+    pos: &Position<V>,
+    use_nnue: UseNnue,
+    bonus_label: &str,
+    eval_dedicated: Fe,
+    trace_dedicated: Ft,
+    bootstrap_bonus: B,
+) -> String
+where
+    V: Variant,
+    AccumulatorCaches: Caches<N>,
+    Fe: FnOnce(&N, &Position<V>, &mut AccumulatorStack, &mut AccumulatorCaches) -> Value,
+    Ft: FnOnce(&N, &Position<V>, &mut AccumulatorStack, &mut AccumulatorCaches) -> NnueEvalTrace<S>,
+    B: Fn(&Position<V>) -> Value,
+{
+    if !pos.checkers().is_empty() {
+        return "Final evaluation: none (in check)".to_string();
+    }
+
+    let mut accumulators = AccumulatorStack::new();
+    let mut ss = String::new();
+    ss.push('\n');
+
+    let (raw, final_v, bootstrap) = if let Some(network) = dedicated {
+        let mut caches = <AccumulatorCaches as Caches<N>>::new(Some(network));
+        let mut trace_acc = AccumulatorStack::new();
+        let t = trace_dedicated(network, pos, &mut trace_acc, &mut caches);
+        ss += &format_trace(pos, &t.positional[..t.layer_stacks], t.correct_bucket);
+        ss.push('\n');
+
+        let nnue = eval_dedicated(network, pos, &mut accumulators, &mut caches);
+        let scaled = if use_nnue == UseNnue::Pure {
+            nnue.clamp(VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1)
+        } else {
+            scale_evaluation(nnue, pos)
+        };
+        (nnue, scaled, false)
+    } else {
+        let chess_net = networks.chess.network().expect("the network is verified");
+        let mut caches = AccumulatorCaches::new(chess_net);
+        ss += &chess_trace(pos, chess_net, &mut caches);
+        ss.push('\n');
+
+        let nnue = chess_net.evaluate(pos, &mut accumulators, &mut caches);
+        let scaled = if use_nnue == UseNnue::Pure {
+            nnue
+        } else {
+            scale_evaluation(nnue, pos)
+        };
+        let total = (scaled + bootstrap_bonus(pos))
+            .clamp(VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1);
+        (nnue, total, true)
+    };
+
+    let _ = writeln!(
+        ss,
+        "NNUE evaluation          {raw:+} (side to move, internal units)"
+    );
+    if bootstrap {
+        let bonus = bootstrap_bonus(pos);
+        let _ = writeln!(
+            ss,
+            "{bonus_label:<24} {bonus:+} (side to move, internal units)"
+        );
+    }
+
+    let (raw, final_v) = if pos.side_to_move() == WHITE {
+        (raw, final_v)
+    } else {
+        (-raw, -final_v)
+    };
+
+    let _ = writeln!(
+        ss,
+        "NNUE evaluation        {:+.2} (white side)",
+        0.01 * f64::from(to_cp(raw, pos))
+    );
+    let _ = writeln!(
+        ss,
+        "Final evaluation      {:+.2} (white side)",
+        0.01 * f64::from(to_cp(final_v, pos))
+    );
+
+    ss
+}
+
 /// Like evaluate(), but instead of returning a value, it returns a string
 /// (suitable for outputting to stdout) that contains the detailed
 /// descriptions and values of each evaluation term. Useful for debugging.
@@ -86,7 +201,7 @@ pub fn trace(pos: &Position, network: &Network) -> String {
         return "Final evaluation: none (in check)".to_string();
     }
 
-    let mut accumulators = AccumulatorStack::new();
+    let mut accumulators = <AccumulatorStack>::new();
     let mut caches = AccumulatorCaches::new(network);
 
     let mut ss = String::new();

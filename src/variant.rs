@@ -13,7 +13,6 @@ use crate::movegen::{GenType, Moves};
 use crate::nnue::eval_file::{EvalFile, NetworkFile, Networks, UseNnue};
 use crate::nnue::{Accumulators, Caches};
 use crate::position::{Position, Prefetcher};
-use crate::search::{SharedState, Worker};
 use crate::syzygy::{SyzygyFormat, Tablebases, Tables};
 use crate::types::*;
 
@@ -45,7 +44,7 @@ pub trait Variant: Copy + Default + fmt::Debug + Eq + Send + Sync + 'static {
     /// The network's accumulators along a search's line
     type Accumulators: Accumulators<Self, Dirties = Self::Dirties>;
     /// A search thread's caches of the network's accumulators
-    type Caches: Caches<Network = Self::Network>;
+    type Caches: Caches<Self::Network>;
 
     /// Checks remaining for `c` (meaningful only when `Self::THREE_CHECK`).
     #[inline(always)]
@@ -198,18 +197,6 @@ pub trait Variant: Copy + Default + fmt::Debug + Eq + Send + Sync + 'static {
     /// Tests whether the static exchange evaluation of a legal move is at
     /// least `threshold`.
     fn see_ge(pos: &Position<Self>, m: Move, threshold: i32) -> bool;
-
-    /// Searches the root of `worker`'s search to `depth` in the window
-    /// (alpha, beta), with the variant's search: Stockfish's for chess and
-    /// Three-check, Atomic-Stockfish's for Atomic.
-    fn search_root(
-        worker: &mut Worker<Self>,
-        sh: &SharedState,
-        pos: &mut Position<Self>,
-        alpha: Value,
-        beta: Value,
-        depth: Depth,
-    ) -> Value;
 }
 
 /// Chess, and Chess960, as Stockfish plays them
@@ -366,18 +353,6 @@ impl Variant for Chess {
     fn see_ge(pos: &Position<Chess>, m: Move, threshold: i32) -> bool {
         pos.chess_see_ge(m, threshold)
     }
-
-    #[inline(always)]
-    fn search_root(
-        worker: &mut Worker<Chess>,
-        sh: &SharedState,
-        pos: &mut Position<Chess>,
-        alpha: Value,
-        beta: Value,
-        depth: Depth,
-    ) -> Value {
-        worker.chess_search_root(sh, pos, alpha, beta, depth)
-    }
 }
 
 impl Variant for Atomic {
@@ -390,7 +365,7 @@ impl Variant for Atomic {
     type Dirties = AtomicDirties;
     type Network = crate::nnue::atomic::AtomicNetwork;
     type Accumulators = crate::nnue::atomic::AtomicAccumulators;
-    type Caches = crate::nnue::atomic::AtomicCaches;
+    type Caches = crate::nnue::accumulator::AccumulatorCaches;
 
     #[inline(always)]
     fn eval_file(networks: &Networks) -> &EvalFile<Self::Network> {
@@ -410,17 +385,16 @@ impl Variant for Atomic {
         caches: &mut Self::Caches,
         use_nnue: UseNnue,
     ) -> Value {
-        crate::evaluate::atomic::evaluate(
-            networks.atomic.network(),
-            pos,
-            accumulators,
-            caches,
-            use_nnue,
-        )
+        let network = networks
+            .atomic
+            .network()
+            .expect("searches check that the network is loaded");
+        crate::evaluate::atomic::evaluate(network, pos, accumulators, caches, use_nnue)
     }
 
     fn trace(networks: &Networks, pos: &Position<Atomic>, use_nnue: UseNnue) -> String {
-        crate::evaluate::atomic::trace(pos, networks.atomic.network(), use_nnue)
+        let network = networks.atomic.network().expect("the network is verified");
+        crate::evaluate::atomic::trace(pos, network, use_nnue)
     }
 
     #[inline(always)]
@@ -458,18 +432,6 @@ impl Variant for Atomic {
     fn see_ge(pos: &Position<Atomic>, m: Move, threshold: i32) -> bool {
         pos.atomic_see_ge(m, threshold)
     }
-
-    #[inline(always)]
-    fn search_root(
-        worker: &mut Worker<Atomic>,
-        sh: &SharedState,
-        pos: &mut Position<Atomic>,
-        alpha: Value,
-        beta: Value,
-        depth: Depth,
-    ) -> Value {
-        worker.atomic_search_root(sh, pos, alpha, beta, depth)
-    }
 }
 
 impl Variant for ThreeCheck {
@@ -483,7 +445,7 @@ impl Variant for ThreeCheck {
     type Dirties = Dirties;
     type Network = crate::nnue::threecheck::ThreeCheckNetwork;
     type Accumulators = crate::nnue::accumulator::AccumulatorStack;
-    type Caches = crate::nnue::threecheck::ThreeCheckCaches;
+    type Caches = crate::nnue::accumulator::AccumulatorCaches;
 
     #[inline(always)]
     fn checks_remaining(extra: &Self::StateExtra, c: Color) -> u8 {
@@ -515,16 +477,16 @@ impl Variant for ThreeCheck {
     }
 
     fn new_caches(networks: &Networks) -> LargePageBox<Self::Caches> {
-        let mut caches = Self::Caches::new(None);
+        let mut caches = Self::Caches::empty();
         Self::clear_caches(&mut caches, networks);
         caches
     }
 
     fn clear_caches(caches: &mut Self::Caches, networks: &Networks) {
         if let Some(network) = networks.threecheck.network() {
-            caches.clear(network);
+            Caches::clear(caches, network);
         } else if let Some(chess) = networks.chess.network() {
-            caches.0.clear(chess);
+            caches.clear(chess);
         }
     }
 
@@ -583,18 +545,6 @@ impl Variant for ThreeCheck {
     fn see_ge(pos: &Position<ThreeCheck>, m: Move, threshold: i32) -> bool {
         pos.chess_see_ge(m, threshold)
     }
-
-    #[inline(always)]
-    fn search_root(
-        worker: &mut Worker<ThreeCheck>,
-        sh: &SharedState,
-        pos: &mut Position<ThreeCheck>,
-        alpha: Value,
-        beta: Value,
-        depth: Depth,
-    ) -> Value {
-        worker.chess_search_root(sh, pos, alpha, beta, depth)
-    }
 }
 
 impl Variant for Crazyhouse {
@@ -608,7 +558,7 @@ impl Variant for Crazyhouse {
     type Dirties = Dirties;
     type Network = crate::nnue::crazyhouse::CrazyhouseNetwork;
     type Accumulators = crate::nnue::accumulator::AccumulatorStack;
-    type Caches = crate::nnue::crazyhouse::CrazyhouseCaches;
+    type Caches = crate::nnue::accumulator::AccumulatorCaches;
 
     #[inline(always)]
     fn hand_count(extra: &Self::StateExtra, c: Color, pt: PieceType) -> u8 {
@@ -690,16 +640,16 @@ impl Variant for Crazyhouse {
     }
 
     fn new_caches(networks: &Networks) -> LargePageBox<Self::Caches> {
-        let mut caches = Self::Caches::new(None);
+        let mut caches = Self::Caches::empty();
         Self::clear_caches(&mut caches, networks);
         caches
     }
 
     fn clear_caches(caches: &mut Self::Caches, networks: &Networks) {
         if let Some(network) = networks.crazyhouse.network() {
-            caches.clear(network);
+            Caches::clear(caches, network);
         } else if let Some(chess) = networks.chess.network() {
-            caches.0.clear(chess);
+            caches.clear(chess);
         }
     }
 
@@ -757,18 +707,6 @@ impl Variant for Crazyhouse {
     #[inline(always)]
     fn see_ge(pos: &Position<Crazyhouse>, m: Move, threshold: i32) -> bool {
         pos.chess_see_ge(m, threshold)
-    }
-
-    #[inline(always)]
-    fn search_root(
-        worker: &mut Worker<Crazyhouse>,
-        sh: &SharedState,
-        pos: &mut Position<Crazyhouse>,
-        alpha: Value,
-        beta: Value,
-        depth: Depth,
-    ) -> Value {
-        worker.chess_search_root(sh, pos, alpha, beta, depth)
     }
 }
 
@@ -851,17 +789,5 @@ impl Variant for Antichess {
         // inverted in Antichess; search/movepick skip SEE pruning under
         // V::ANTICHESS.
         true
-    }
-
-    #[inline(always)]
-    fn search_root(
-        worker: &mut Worker<Antichess>,
-        sh: &SharedState,
-        pos: &mut Position<Antichess>,
-        alpha: Value,
-        beta: Value,
-        depth: Depth,
-    ) -> Value {
-        worker.chess_search_root(sh, pos, alpha, beta, depth)
     }
 }

@@ -551,7 +551,7 @@ impl Position<Antichess> {
 
         self.game_ply += 1;
         st.rule50 += 1;
-        st.plies_from_null += 1;
+        st.rep_window += 1;
 
         let Dirties {
             dirty_piece: dp,
@@ -609,6 +609,7 @@ impl Position<Antichess> {
             st.material_key ^= ZOBRIST.psq[captured.idx()][(8 + remaining) as usize & 63];
 
             st.rule50 = 0;
+            st.rep_window = 0;
         } else {
             dp.remove_sq = Square::NONE;
         }
@@ -649,6 +650,7 @@ impl Position<Antichess> {
 
             st.pawn_key ^= ZOBRIST.psq[pc.idx()][from.idx()] ^ ZOBRIST.psq[pc.idx()][to.idx()];
             st.rule50 = 0;
+            st.rep_window = 0;
         } else {
             let keys = ZOBRIST.psq[pc.idx()][from.idx()] ^ ZOBRIST.psq[pc.idx()][to.idx()];
             st.non_pawn_key[us.idx()] ^= keys;
@@ -684,7 +686,7 @@ impl Position<Antichess> {
         st.piece_placement = pack_pieces(&self.board);
 
         st.repetition = 0;
-        let end = st.rule50.min(st.plies_from_null);
+        let end = st.rep_window;
         if end >= 4 {
             let n = self.states.len();
             let mut i = 4;

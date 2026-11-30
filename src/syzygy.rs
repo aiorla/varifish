@@ -1770,6 +1770,8 @@ fn do_probe_table<V: Variant, const T: usize>(
 
     // Then we reorder the pieces to have the same sequence as the one stored
     // in pieces[i]: the sequence that ensures the best compression.
+    // Stockfish's loop as it is: it swaps `pieces` while it reads `d.pieces`.
+    #[allow(clippy::needless_range_loop)]
     for i in lead_pawns_cnt..size - 1 {
         for j in i + 1..size {
             if d.pieces[i] == pieces[j] {

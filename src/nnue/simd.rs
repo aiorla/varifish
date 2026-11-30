@@ -349,6 +349,7 @@ mod platform {
     }
 
     /// The i32 lanes greater than zero, a bit each.
+    #[cfg(use_ssse3)]
     #[inline(always)]
     pub fn vec_nnz(a: VecT) -> u32 {
         unsafe { _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(a, _mm_setzero_si128()))) as u32 }
@@ -523,43 +524,61 @@ macro_rules! pack_sse {
 #[cfg(all(use_sse2, not(use_avx2)))]
 pack_sse!(
     /// `_mm_packus_epi16`
-    mm_packus_epi16, "packuswb"
+    mm_packus_epi16,
+    "packuswb"
 );
 #[cfg(all(use_sse2, not(use_avx2)))]
 pack_sse!(
     /// `_mm_packs_epi16`
-    mm_packs_epi16, "packsswb"
+    mm_packs_epi16,
+    "packsswb"
 );
 #[cfg(all(use_sse41, not(use_avx2)))]
 pack_sse!(
     /// `_mm_packus_epi32`
-    mm_packus_epi32, "packusdw"
+    mm_packus_epi32,
+    "packusdw"
 );
 
 #[cfg(all(use_avx2, not(use_avx512)))]
 pack!(
     /// `_mm256_packus_epi16`
-    mm256_packus_epi16, __m256i, ymm_reg, "vpackuswb"
+    mm256_packus_epi16,
+    __m256i,
+    ymm_reg,
+    "vpackuswb"
 );
 #[cfg(all(use_avx2, not(use_avx512)))]
 pack!(
     /// `_mm256_packs_epi16`
-    mm256_packs_epi16, __m256i, ymm_reg, "vpacksswb"
+    mm256_packs_epi16,
+    __m256i,
+    ymm_reg,
+    "vpacksswb"
 );
 #[cfg(all(use_avx2, not(use_avx512)))]
 pack!(
     /// `_mm256_packs_epi32`
-    mm256_packs_epi32, __m256i, ymm_reg, "vpackssdw"
+    mm256_packs_epi32,
+    __m256i,
+    ymm_reg,
+    "vpackssdw"
 );
 #[cfg(use_avx512)]
 pack!(
     /// `_mm512_packus_epi16`
-    mm512_packus_epi16, __m512i, zmm_reg, "vpackuswb"
+    mm512_packus_epi16,
+    __m512i,
+    zmm_reg,
+    "vpackuswb"
 );
 #[cfg(use_avx512)]
 pack!(
     /// `_mm512_packs_epi32`
-    mm512_packs_epi32, __m512i, zmm_reg, "vpackssdw"
+    mm512_packs_epi32,
+    __m512i,
+    zmm_reg,
+    "vpackssdw"
 );
 
 #[cfg(use_avx512)]
@@ -791,6 +810,7 @@ mod affine {
     }
 
     /// The four inputs at `a`, repeated across a vector.
+    #[cfg(record_nnz)]
     #[inline(always)]
     pub unsafe fn vec_load_32(a: *const u8) -> InVec {
         unsafe {

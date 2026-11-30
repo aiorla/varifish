@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use crate::evaluate::EVAL_FILE_DEFAULT_NAME;
 use crate::misc::{IStream, get_hardware_concurrency};
 use crate::nnue::eval_file::{Networks, UseNnue};
 use crate::options::{OptionsMap, UciOption};
@@ -126,7 +125,6 @@ impl AnyGame {
 
 pub struct Engine {
     binary_directory: PathBuf,
-    embedded_network: &'static [u8],
 
     game: AnyGame,
     options: OptionsMap,
@@ -137,10 +135,9 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// An engine playing chess, with the default chess network embedded in
-    /// the binary, `embedded_network`, or none if it is empty. Network files
-    /// are looked for in the working directory and in `binary_directory`.
-    pub fn new(binary_directory: PathBuf, embedded_network: &'static [u8]) -> Engine {
+    /// An engine playing chess. Network files are looked for in the working
+    /// directory and in `binary_directory`.
+    pub fn new(binary_directory: PathBuf) -> Engine {
         let max_threads = 1024.max(4 * get_hardware_concurrency() as i32);
 
         let mut options = OptionsMap::default();
@@ -174,7 +171,8 @@ impl Engine {
             "Use NNUE",
             UciOption::combo(UseNnue::default().name(), &UseNnue::ALL.map(UseNnue::name)),
         );
-        options.add("EvalFile", UciOption::string(EVAL_FILE_DEFAULT_NAME));
+        // Empty, it names each variant's default network.
+        options.add("EvalFile", UciOption::string(""));
         #[cfg(feature = "tune")]
         for tunable in crate::tune::ALL {
             options.add(
@@ -184,11 +182,10 @@ impl Engine {
         }
 
         let mut networks = Networks::default();
-        networks.load(&binary_directory, Path::new(""), embedded_network);
+        networks.load(&binary_directory, Path::new(""));
 
         let mut engine = Engine {
             binary_directory,
-            embedded_network,
             game: AnyGame::new(VariantKind::default(), false),
             options,
             shared: Arc::new(SharedState::new(networks)),
@@ -238,7 +235,7 @@ impl Engine {
         }
     }
 
-    /// How Atomic is evaluated
+    /// How the evaluation uses the variant's network
     fn use_nnue(&self) -> UseNnue {
         UseNnue::from_name(self.options.get("Use NNUE").as_str()).unwrap_or_default()
     }
@@ -412,9 +409,8 @@ impl Engine {
         let networks = &self.shared.networks;
         match V::verify_network(networks, &file) {
             Ok(info) => {
+                // The network's description and where it lives
                 (self.on_verify_network)(&info);
-                // The network is not shared between processes.
-                (self.on_verify_network)("Network replica 1: Local memory.");
                 Ok(())
             }
             Err(message) => {
@@ -433,8 +429,8 @@ impl Engine {
     }
 
     fn load_network(&mut self, file: &Path) {
-        let (directory, embedded) = (self.binary_directory.clone(), self.embedded_network);
-        self.shared_mut().networks.load(&directory, file, embedded);
+        let directory = self.binary_directory.clone();
+        self.shared_mut().networks.load(&directory, file);
         with_game!(&self.game, g => g.threads.clear(&self.shared));
     }
 

@@ -114,8 +114,6 @@ struct Lines {
     line: [[Bitboard; SQUARE_NB]; SQUARE_NB],
     between: [[Bitboard; SQUARE_NB]; SQUARE_NB],
     inverse_ray_pass: [[Bitboard; SQUARE_NB]; SQUARE_NB],
-    diag: [Bitboard; SQUARE_NB],
-    anti_diag: [Bitboard; SQUARE_NB],
 }
 
 static LINES: Lines = {
@@ -123,8 +121,6 @@ static LINES: Lines = {
         line: [[Bitboard::EMPTY; SQUARE_NB]; SQUARE_NB],
         between: [[Bitboard::EMPTY; SQUARE_NB]; SQUARE_NB],
         inverse_ray_pass: [[Bitboard::EMPTY; SQUARE_NB]; SQUARE_NB],
-        diag: [Bitboard::EMPTY; SQUARE_NB],
-        anti_diag: [Bitboard::EMPTY; SQUARE_NB],
     };
     let mut s1 = 0;
     while s1 < SQUARE_NB {
@@ -151,8 +147,6 @@ static LINES: Lines = {
             }
             i += 1;
         }
-        lines.diag[s1] = Bitboard(line_mask(s1 as u8, NORTH_EAST, SOUTH_WEST) | (1 << s1));
-        lines.anti_diag[s1] = Bitboard(line_mask(s1 as u8, NORTH_WEST, SOUTH_EAST) | (1 << s1));
         s1 += 1;
     }
     lines
@@ -178,14 +172,16 @@ pub fn ray_pass_bb(s1: Square, s2: Square) -> Bitboard {
     LINES.inverse_ray_pass[s2.idx()][s1.idx()]
 }
 
+/// The diagonal through `s`, without `s`.
 #[inline(always)]
-pub fn diag_bb(s: Square) -> Bitboard {
-    LINES.diag[s.idx()]
+pub fn diag_mask_bb(s: Square) -> Bitboard {
+    Bitboard(sliders::DUAL_MAGICS[s.idx()].mask_diag)
 }
 
+/// The anti-diagonal through `s`, without `s`.
 #[inline(always)]
-pub fn antidiag_bb(s: Square) -> Bitboard {
-    LINES.anti_diag[s.idx()]
+pub fn antidiag_mask_bb(s: Square) -> Bitboard {
+    Bitboard(sliders::DUAL_MAGICS[s.idx()].mask_antidiag)
 }
 
 /// The attacks of piece type `pt` (not a pawn) from `s` on an empty board.
@@ -249,8 +245,8 @@ pub fn piece_attacks_bb(pc: Piece, s: Square, occupied: Bitboard) -> Bitboard {
 /// <https://www.chessprogramming.org/Hyperbola_Quintessence>. Files and both
 /// diagonals reverse by a byte swap, since each of those lines has one square
 /// per byte. Ranks, which a byte swap cannot reverse, come from a table
-/// indexed by the slider's file and the rank's six inner squares (the edge
-/// squares never change the attacks). With AVX2 the three lines go in one
+/// indexed by the rank's six inner squares (the edge squares never change the
+/// attacks) and the slider's file. With AVX2 the three lines go in one
 /// vector, and with WebAssembly's SIMD128 the diagonals in one and the file
 /// in another; elsewhere they are computed one by one.
 mod sliders {
@@ -259,60 +255,52 @@ mod sliders {
     #[cfg(use_avx2)]
     use std::arch::x86_64::*;
 
-    use super::{BISHOP_DIRECTIONS, ROOK_DIRECTIONS, line_mask, sliding_attack};
+    use super::{line_mask, sliding_attack};
     use crate::types::*;
 
-    static RANK_ATTACKS: [[u8; 64]; FILE_NB] = {
-        let mut table = [[0; 64]; FILE_NB];
-        let mut file = 0;
-        while file < FILE_NB {
-            let mut occ6 = 0;
-            while occ6 < 64 {
-                table[file][occ6] =
+    static RANK_ATTACKS: [[u8; FILE_NB]; 64] = {
+        let mut table = [[0; FILE_NB]; 64];
+        let mut occ6 = 0;
+        while occ6 < 64 {
+            let mut file = 0;
+            while file < FILE_NB {
+                table[occ6][file] =
                     sliding_attack(ROOK, Square(file as u8), (occ6 as u64) << 1) as u8;
-                occ6 += 1;
+                file += 1;
             }
-            file += 1;
+            occ6 += 1;
         }
         table
     };
 
+    /// The masks of a square's lines, without the square, and the square.
+    /// The masks leave the slider out, so the hyperbola subtracts the square
+    /// rather than twice it.
     #[repr(C, align(32))]
-    struct DualMagic {
-        // File, diagonal, anti-diagonal, unused.
-        masks: [u64; 4],
-        // 2 * square_bb(sq) and 2 * square_bb(63 - sq).
-        r: u64,
-        rr: u64,
-        file: u32,
-        // 8 * rank_of(sq)
-        shift: u32,
+    pub(super) struct DualMagic {
+        pub(super) mask_diag: u64,
+        pub(super) mask_antidiag: u64,
+        mask_file: u64,
+        square: u64,
     }
 
-    static DUAL_MAGICS: [DualMagic; SQUARE_NB] = {
+    pub(super) static DUAL_MAGICS: [DualMagic; SQUARE_NB] = {
         let mut magics = [const {
             DualMagic {
-                masks: [0; 4],
-                r: 0,
-                rr: 0,
-                file: 0,
-                shift: 0,
+                mask_diag: 0,
+                mask_antidiag: 0,
+                mask_file: 0,
+                square: 0,
             }
         }; SQUARE_NB];
         let mut s = 0;
         while s < SQUARE_NB {
             let sq = s as u8;
             magics[s] = DualMagic {
-                masks: [
-                    line_mask(sq, ROOK_DIRECTIONS[0], ROOK_DIRECTIONS[1]),
-                    line_mask(sq, BISHOP_DIRECTIONS[0], BISHOP_DIRECTIONS[2]),
-                    line_mask(sq, BISHOP_DIRECTIONS[3], BISHOP_DIRECTIONS[1]),
-                    0,
-                ],
-                r: (1u64 << s) << 1,
-                rr: (1u64 << (63 - s)) << 1,
-                file: (s & 7) as u32,
-                shift: 8 * (s >> 3) as u32,
+                mask_diag: line_mask(sq, NORTH_EAST, SOUTH_WEST),
+                mask_antidiag: line_mask(sq, NORTH_WEST, SOUTH_EAST),
+                mask_file: line_mask(sq, NORTH, SOUTH),
+                square: 1u64 << s,
             };
             s += 1;
         }
@@ -320,10 +308,10 @@ mod sliders {
     };
 
     #[inline(always)]
-    fn rank_attacks(m: &DualMagic, occupied: u64) -> u64 {
-        let row =
-            RANK_ATTACKS[(m.file & 7) as usize][((occupied >> (m.shift + 1)) & 0x3f) as usize];
-        (row as u64) << m.shift
+    fn rank_attacks(s: Square, occupied: u64) -> u64 {
+        let shift = s.0 as u32 & 56;
+        let occ6 = ((occupied >> shift) & 0x7e) >> 1;
+        (RANK_ATTACKS[occ6 as usize][s.idx() & 7] as u64) << shift
     }
 
     /// Bishop and rook attacks at once. Callers that need one of them leave
@@ -332,39 +320,40 @@ mod sliders {
     #[inline(always)]
     pub fn both_attacks(s: Square, occupied: u64) -> (u64, u64) {
         let m = &DUAL_MAGICS[s.idx()];
-        let rank_attacks = rank_attacks(m, occupied);
+        let rank_attacks = rank_attacks(s, occupied);
         // SAFETY: AVX2 is enabled for the whole build (this function exists
-        // only then), and `masks` is 32-byte aligned for the aligned load.
+        // only then), and `DualMagic` is 32 bytes, 32-byte aligned, for the
+        // aligned load.
         unsafe {
-            // Byte swap within each 128-bit lane.
+            // Byte swap within each 64-bit lane.
             let bswap = |v: __m256i| {
                 _mm256_shuffle_epi8(
                     v,
                     _mm256_set_epi8(
-                        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6,
-                        7, 8, 9, 10, 11, 12, 13, 14, 15,
+                        8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+                        14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
                     ),
                 )
             };
             // Each lane holds a mask, and follows the scalar algorithm below.
-            let mask = _mm256_load_si256(m.masks.as_ptr().cast::<__m256i>());
-            let rs = _mm256_set1_epi64x(m.r as i64);
-            let rrs = _mm256_set1_epi64x(m.rr as i64);
+            let mask = _mm256_load_si256((m as *const DualMagic).cast::<__m256i>());
+            let rs = _mm256_set1_epi64x(m.square as i64);
+            let rrs = bswap(rs);
 
             let o = _mm256_and_si256(mask, _mm256_set1_epi64x(occupied as i64));
             let fwd = _mm256_sub_epi64(o, rs);
             let rev = bswap(_mm256_sub_epi64(bswap(o), rrs));
             let result = _mm256_and_si256(_mm256_xor_si256(fwd, rev), mask);
 
-            // Lane 0: rook attacks along the file; lanes 1 and 2: bishop
-            // attacks.
-            let rook_bishop =
-                _mm256_or_si256(result, _mm256_permute4x64_epi64::<0b11_01_10_00>(result));
+            // Lanes 0 and 1: bishop attacks; lane 2: rook attacks along the
+            // file.
+            let diagonals = _mm256_castsi256_si128(result);
+            let bishop = _mm_or_si128(diagonals, _mm_srli_si128::<8>(diagonals));
+            let file = _mm256_extracti128_si256::<1>(result);
 
             (
-                _mm_extract_epi64::<1>(_mm256_castsi256_si128(rook_bishop)) as u64,
-                (_mm_cvtsi128_si64(_mm256_castsi256_si128(result)) as u64)
-                    .wrapping_add(rank_attacks),
+                _mm_cvtsi128_si64(bishop) as u64,
+                _mm_cvtsi128_si64(file) as u64 | rank_attacks,
             )
         }
     }
@@ -376,15 +365,15 @@ mod sliders {
     #[inline(always)]
     pub fn both_attacks(s: Square, occupied: u64) -> (u64, u64) {
         let m = &DUAL_MAGICS[s.idx()];
-        let rank_attacks = rank_attacks(m, occupied);
+        let rank_attacks = rank_attacks(s, occupied);
 
         // Byte swap within each 64-bit lane.
         let bswap =
             |v: v128| i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8>(v, v);
 
         let occ = i64x2_splat(occupied as i64);
-        let rs = i64x2_splat(m.r as i64);
-        let rrs = i64x2_splat(m.rr as i64);
+        let rs = i64x2_splat(m.square as i64);
+        let rrs = bswap(rs);
 
         // Two lanes of the scalar algorithm below
         let hyperbola2 = |mask: v128| {
@@ -395,12 +384,12 @@ mod sliders {
         };
 
         // Bishop: [diagonal, anti-diagonal]; rook: [file, none].
-        let diags = hyperbola2(u64x2(m.masks[1], m.masks[2]));
-        let file = hyperbola2(u64x2(m.masks[0], 0));
+        let diags = hyperbola2(u64x2(m.mask_diag, m.mask_antidiag));
+        let file = hyperbola2(u64x2(m.mask_file, 0));
 
         (
             u64x2_extract_lane::<0>(diags) | u64x2_extract_lane::<1>(diags),
-            u64x2_extract_lane::<0>(file).wrapping_add(rank_attacks),
+            u64x2_extract_lane::<0>(file) | rank_attacks,
         )
     }
 
@@ -410,13 +399,14 @@ mod sliders {
     #[inline(always)]
     pub fn scalar_both_attacks(s: Square, occupied: u64) -> (u64, u64) {
         let m = &DUAL_MAGICS[s.idx()];
+        let rr = m.square.swap_bytes();
         let hyperbola = |mask: u64| {
             let o = occupied & mask;
-            (o.wrapping_sub(m.r) ^ o.swap_bytes().wrapping_sub(m.rr).swap_bytes()) & mask
+            (o.wrapping_sub(m.square) ^ o.swap_bytes().wrapping_sub(rr).swap_bytes()) & mask
         };
         (
-            hyperbola(m.masks[1]) | hyperbola(m.masks[2]),
-            hyperbola(m.masks[0]).wrapping_add(rank_attacks(m, occupied)),
+            hyperbola(m.mask_diag) | hyperbola(m.mask_antidiag),
+            hyperbola(m.mask_file) | rank_attacks(s, occupied),
         )
     }
 
@@ -485,7 +475,10 @@ mod tests {
 
     #[test]
     fn lines_between_and_rays() {
-        assert_eq!(line_bb(Square::A1, Square::C3), diag_bb(Square::A1));
+        assert_eq!(
+            line_bb(Square::A1, Square::C3),
+            diag_mask_bb(Square::A1) | Square::A1
+        );
         assert_eq!(line_bb(Square::A1, Square::B3), Bitboard::EMPTY);
         assert_eq!(
             between_bb(Square::A1, Square::D4),
@@ -499,8 +492,8 @@ mod tests {
         );
         assert_eq!(ray_pass_bb(Square::C3, Square::B2), Square::B2 | Square::A1);
         assert_eq!(
-            antidiag_bb(Square::H1),
-            between_bb(Square::A8, Square::H1) | Square::A8
+            antidiag_mask_bb(Square::H1),
+            between_bb(Square::A8, Square::H1) ^ Square::H1 | Square::A8
         );
     }
 

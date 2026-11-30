@@ -13,15 +13,13 @@ use std::mem::MaybeUninit;
 
 use crate::memory::LargePageBox;
 use crate::nnue::accumulator::{AccumulatorCaches, AccumulatorStack};
-use crate::nnue::architecture::{L1, L2, L3, NetworkArchitecture};
-use crate::nnue::common::{Aligned, OUTPUT_SCALE, Reader, VERSION, write_i16s, write_u32};
+use crate::nnue::architecture::{L1, NetworkArchitecture};
+use crate::nnue::common::{Aligned, OUTPUT_SCALE};
 use crate::nnue::eval_file::NetworkFile;
-use crate::nnue::feature_transformer::{
-    FeatureTransformer, INPUT_DIMENSIONS, INVERSE_PACKUS_EPI16_ORDER, PACKUS_EPI16_ORDER, permute,
-};
+use crate::nnue::feature_transformer::FeatureTransformer;
 use crate::nnue::network::{
-    LAYER_STACK_TABLE_HASH, read_hash, read_header, read_layer_stack_table_n,
-    write_layer_stack_table_n,
+    LAYER_STACK_TABLE_HASH, NnueEvalTrace, read_extra_bias_body, size_and_dimensions_with_extra,
+    write_extra_bias_body,
 };
 use crate::nnue::nnz_helper::NnzInfo;
 use crate::position::{CrazyhouseState, HAND_TYPES, Position};
@@ -57,13 +55,6 @@ pub const POCKET_STATES: usize = 9;
 /// states (board or hand) × 9 pocket activity states.
 pub const RAW_LAYER_STACKS: usize = 4 * 4 * POCKET_STATES;
 pub const LAYER_STACKS: usize = RAW_LAYER_STACKS;
-
-/// Evaluation by each stored layer stack of a Crazyhouse network, for `eval`.
-pub struct CrazyhouseEvalTrace {
-    pub positional: [Value; LAYER_STACKS],
-    pub correct_bucket: usize,
-    pub layer_stacks: usize,
-}
 
 /// Crazyhouse's dedicated SFNNv20 network.
 pub struct CrazyhouseNetwork {
@@ -140,78 +131,34 @@ impl CrazyhouseNetwork {
 
     /// Reads a Crazyhouse SFNNv20 network file and its description.
     pub fn read(bytes: &[u8]) -> Option<(LargePageBox<CrazyhouseNetwork>, Vec<u8>)> {
-        let mut reader = Reader::new(bytes);
-        let (hash_value, description) = read_header(&mut reader)?;
-        if hash_value != Self::HASH {
-            return None;
-        }
-
         let mut network = Self::zeroed();
         let net = &mut *network;
-        let stored = read_layer_stack_table_n(
-            &mut reader,
+        let description = read_extra_bias_body(
+            bytes,
+            Self::HASH,
+            HAND_WEIGHTS_HASH,
             &mut net.layer_stack_fallback,
             &mut net.layer_stack_index,
-            LAYER_STACKS,
+            &mut net.stored_layer_stacks,
+            &mut net.feature_transformer,
+            &mut net.hand_weights,
+            &mut net.network,
         )?;
-        net.stored_layer_stacks = stored;
-
-        if !read_hash(&mut reader, FeatureTransformer::get_hash_value())
-            || !network.feature_transformer.read_parameters(&mut reader)
-        {
-            return None;
-        }
-        if !read_hash(&mut reader, HAND_WEIGHTS_HASH) {
-            return None;
-        }
-        for row in &mut network.hand_weights {
-            reader.read_i16s(&mut row.0);
-            permute(&mut row.0, &PACKUS_EPI16_ORDER);
-        }
-        if !reader.good() {
-            return None;
-        }
-
-        for stack in &mut network.network[..stored] {
-            if !read_hash(&mut reader, NetworkArchitecture::get_hash_value())
-                || !stack.read_parameters(&mut reader)
-            {
-                return None;
-            }
-        }
-
-        (reader.good() && reader.at_end()).then_some((network, description))
+        Some((network, description))
     }
 
     /// Writes the network in its file format with `description`.
     pub fn write(&self, description: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        write_u32(&mut out, VERSION);
-        write_u32(&mut out, Self::HASH);
-        write_u32(&mut out, description.len() as u32);
-        out.extend_from_slice(description);
-
-        write_layer_stack_table_n(
-            &mut out,
+        write_extra_bias_body(
+            description,
+            Self::HASH,
+            HAND_WEIGHTS_HASH,
             self.stored_layer_stacks,
             &self.layer_stack_fallback,
-        );
-
-        write_u32(&mut out, FeatureTransformer::get_hash_value());
-        self.feature_transformer.write_parameters(&mut out);
-
-        write_u32(&mut out, HAND_WEIGHTS_HASH);
-        for row in &self.hand_weights {
-            let mut unpermuted = row.0;
-            permute(&mut unpermuted, &INVERSE_PACKUS_EPI16_ORDER);
-            write_i16s(&mut out, &unpermuted);
-        }
-
-        for stack in &self.network[..self.stored_layer_stacks] {
-            write_u32(&mut out, NetworkArchitecture::get_hash_value());
-            stack.write_parameters(&mut out);
-        }
-        out
+            &self.feature_transformer,
+            &self.hand_weights,
+            &self.network,
+        )
     }
 
     #[inline(always)]
@@ -270,7 +217,7 @@ impl CrazyhouseNetwork {
         pos: &Position<Crazyhouse>,
         accumulators: &mut AccumulatorStack,
         caches: &mut AccumulatorCaches,
-    ) -> CrazyhouseEvalTrace {
+    ) -> NnueEvalTrace<LAYER_STACKS> {
         let mut transformed_features = MaybeUninit::<Aligned<[u8; L1]>>::uninit();
         let mut nnz_info = NnzInfo::default();
         let correct_bucket = self.layer_stack(pos);
@@ -284,7 +231,7 @@ impl CrazyhouseNetwork {
         );
 
         let layer_stacks = self.stored_layer_stacks;
-        CrazyhouseEvalTrace {
+        NnueEvalTrace {
             positional: std::array::from_fn(|bucket| {
                 if bucket < layer_stacks {
                     self.network[bucket].propagate(transformed_features, &nnz_info) / OUTPUT_SCALE
@@ -332,42 +279,22 @@ impl NetworkFile for CrazyhouseNetwork {
         "Crazyhouse FullThreats+PP_3Wide+K32H3+Hands SFNNv20 "
     }
 
-    fn download_url() -> String {
-        format!(
-            "https://github.com/aiorla/varifish/releases/download/networks/{}",
-            Self::DEFAULT_NAME
-        )
-    }
-
     fn size_and_dimensions(&self) -> String {
-        let size = (size_of::<FeatureTransformer>()
-            + size_of::<[Aligned<[i16; L1]>; HAND_FEATURES]>()
-            + self.stored_layer_stacks * size_of::<NetworkArchitecture>())
-            / (1024 * 1024);
-        let stacks = self.stored_layer_stacks;
-        format!("({size}MiB, ({INPUT_DIMENSIONS}, {L1}, {L2}, {L3}, 1) x {stacks})")
+        size_and_dimensions_with_extra::<HAND_FEATURES>(self.stored_layer_stacks)
     }
 }
 
-/// Accumulator caches for Crazyhouse (identical layout to chess's).
-#[repr(transparent)]
-pub struct CrazyhouseCaches(pub AccumulatorCaches);
-
-impl crate::nnue::Caches for CrazyhouseCaches {
-    type Network = CrazyhouseNetwork;
-
-    fn new(network: Option<&CrazyhouseNetwork>) -> LargePageBox<CrazyhouseCaches> {
-        // SAFETY: `CrazyhouseCaches` is a transparent wrapper around `AccumulatorCaches`.
-        let mut caches = unsafe { LargePageBox::<CrazyhouseCaches>::zeroed() };
+impl crate::nnue::Caches<CrazyhouseNetwork> for AccumulatorCaches {
+    fn new(network: Option<&CrazyhouseNetwork>) -> LargePageBox<Self> {
+        let mut caches = AccumulatorCaches::empty();
         if let Some(network) = network {
-            caches.clear(network);
+            caches.clear_with_biases(&network.feature_transformer.biases.0);
         }
         caches
     }
 
     fn clear(&mut self, network: &CrazyhouseNetwork) {
-        self.0
-            .clear_with_biases(&network.feature_transformer.biases.0);
+        self.clear_with_biases(&network.feature_transformer.biases.0);
     }
 }
 
@@ -375,6 +302,7 @@ impl crate::nnue::Caches for CrazyhouseCaches {
 mod tests {
     use super::*;
     use crate::nnue::Caches;
+    use crate::nnue::common::Reader;
     use crate::nnue::network::Network as ChessNetwork;
 
     #[test]
@@ -399,7 +327,7 @@ mod tests {
         extra.push(0);
         assert!(CrazyhouseNetwork::read(&extra).is_none());
 
-        let chess_bytes = ChessNetwork::zeroed_with_stacks(1).write(b"chess");
+        let chess_bytes = <ChessNetwork>::zeroed_with_stacks(1).write(b"chess");
         assert!(CrazyhouseNetwork::read(&chess_bytes).is_none());
     }
 
@@ -455,9 +383,11 @@ mod tests {
         let mut reader = Reader::new(&stack_bytes);
         assert!(net.network[0].read_parameters(&mut reader) && reader.at_end());
 
+        let caches_for =
+            |n: &CrazyhouseNetwork| <AccumulatorCaches as Caches<CrazyhouseNetwork>>::new(Some(n));
         let bytes = net.write(b"non-zero crazyhouse");
         let (loaded, _) = CrazyhouseNetwork::read(&bytes).unwrap();
-        let mut caches = CrazyhouseCaches::new(Some(&loaded));
+        let mut caches = caches_for(&loaded);
         let mut accumulators = AccumulatorStack::new();
 
         let networks = Networks {
@@ -481,11 +411,11 @@ mod tests {
         )
         .unwrap();
         let mut a1 = AccumulatorStack::new();
-        let mut c1 = CrazyhouseCaches::new(Some(eval_net));
+        let mut c1 = caches_for(eval_net);
         let mut a2 = AccumulatorStack::new();
-        let mut c2 = CrazyhouseCaches::new(Some(eval_net));
-        let v_empty = eval_net.evaluate(&p_empty, &mut a1, &mut c1.0);
-        let v_hand = eval_net.evaluate(&p_hand, &mut a2, &mut c2.0);
+        let mut c2 = caches_for(eval_net);
+        let v_empty = eval_net.evaluate(&p_empty, &mut a1, &mut c1);
+        let v_hand = eval_net.evaluate(&p_hand, &mut a2, &mut c2);
         assert_ne!(v_empty, v_hand);
 
         // Play a random Crazyhouse game with pockets, drops, captures, and
@@ -499,10 +429,10 @@ mod tests {
         let mut drop_plies = 0usize;
         for _ in 0..80 {
             if !pos.in_check() {
-                let inc = eval_net.evaluate(&pos, &mut accumulators, &mut caches.0);
+                let inc = eval_net.evaluate(&pos, &mut accumulators, &mut caches);
                 let mut fresh_acc = AccumulatorStack::new();
-                let mut fresh_cache = CrazyhouseCaches::new(Some(eval_net));
-                let fresh = eval_net.evaluate(&pos, &mut fresh_acc, &mut fresh_cache.0);
+                let mut fresh_cache = caches_for(eval_net);
+                let fresh = eval_net.evaluate(&pos, &mut fresh_acc, &mut fresh_cache);
                 assert_eq!(inc, fresh, "incremental != fresh at {}", pos.fen());
             }
             let moves = MoveList::new::<ALL>(&pos);

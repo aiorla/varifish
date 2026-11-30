@@ -15,10 +15,6 @@ use crate::position::Position;
 use crate::types::*;
 use crate::variant::Variant;
 
-mod atomic;
-
-pub use atomic::AtomicMovePicker;
-
 // The stages of the move picker. Each kind of move picker (main search,
 // quiescence search, evasions, ProbCut) has its first stage after the TT
 // move and the generation of its first moves.
@@ -313,6 +309,10 @@ impl<'a> MovePicker<'a> {
     /// Victim (MVV), preferring captures with a good history. Quiet moves are
     /// ordered using the history tables. Returns the end of the moves
     /// written.
+    ///
+    /// Atomic's captures are ordered by what their blast explodes, where
+    /// Atomic-Stockfish's are by the piece taken, so the threshold between
+    /// good and bad captures follows the blast too.
     #[inline(always)]
     fn score<const T: GenType, V: Variant>(
         &mut self,
@@ -345,6 +345,16 @@ impl<'a> MovePicker<'a> {
             None
         };
 
+        // In Atomic a capture is worth what its blast explodes, and a queen
+        // promotion that captures nothing, nothing.
+        let blast_value = |m: Move| {
+            if pos.capture(m) {
+                pos.atomic_blast_value(m)
+            } else {
+                0
+            }
+        };
+
         let mut it = self.cur;
         for &m in ml {
             let from = m.from_sq();
@@ -356,6 +366,9 @@ impl<'a> MovePicker<'a> {
             let value = if T == CAPTURES {
                 if V::ANTICHESS {
                     h.capture_history[pc.idx()][to.idx()][captured_piece.type_of().idx()].get()
+                } else if V::ATOMIC {
+                    h.capture_history[pc.idx()][to.idx()][captured_piece.type_of().idx()].get()
+                        + 7 * blast_value(m)
                 } else {
                     h.capture_history[pc.idx()][to.idx()][captured_piece.type_of().idx()].get()
                         + 7 * captured_piece.value()
@@ -392,7 +405,11 @@ impl<'a> MovePicker<'a> {
             } else {
                 // EVASIONS
                 if pos.capture_stage(m) {
-                    captured_piece.value() + (1 << 28)
+                    if V::ATOMIC {
+                        blast_value(m) + (1 << 28)
+                    } else {
+                        captured_piece.value() + (1 << 28)
+                    }
                 } else {
                     main_history[m.raw() as usize].get() + ch[0][pc.idx()][to.idx()].get()
                 }
@@ -588,6 +605,25 @@ impl<'a> MovePicker<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uci::move_to_uci;
+    use crate::variant::{Atomic, Chess};
+
+    #[test]
+    fn atomic_captures_are_ordered_by_their_blast() {
+        // Bxb7 takes a rook, but bxc5 explodes the queen next to the pawn.
+        let fen = "7k/1r6/3q4/2p5/1P6/8/6B1/4K3 w - - 0 1";
+        let shared = SharedHistories::new(1);
+        let h = WorkerHistories::new();
+        let ch = [shared.continuation(0); 6];
+
+        let pos = Position::<Atomic>::from_fen(fen, false).unwrap();
+        let mut mp = MovePicker::new(&pos, Move::none(), DEPTH_QS, ch, 0);
+        assert_eq!(move_to_uci(mp.next_move(&pos, &h, &shared), false), "b4c5");
+
+        let pos = Position::<Chess>::from_fen(fen, false).unwrap();
+        let mut mp = MovePicker::new(&pos, Move::none(), DEPTH_QS, ch, 0);
+        assert_eq!(move_to_uci(mp.next_move(&pos, &h, &shared), false), "g2b7");
+    }
 
     fn ext(values: &[i32]) -> Vec<ExtMove> {
         values

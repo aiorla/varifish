@@ -16,7 +16,7 @@ use std::arch::aarch64::*;
 use std::arch::wasm32::*;
 use std::mem::MaybeUninit;
 
-use super::accumulator::{AccumulatorCaches, AccumulatorStack};
+use super::accumulator::{AccumulatorCaches, AccumulatorStack, MoveRecord};
 use super::architecture::{L1, PairFeatureSet, PsqFeatureSet, ThreatFeatureSet};
 use super::common::{Aligned, FT_MAX_VAL, Reader, write_i8s, write_i16s};
 use super::nnz_helper::NnzInfo;
@@ -211,10 +211,10 @@ impl FeatureTransformer {
 
     /// Convert input features: writes `output` and returns it.
     #[inline(always)]
-    pub fn transform<'a, V: crate::variant::Variant>(
+    pub fn transform<'a, V: crate::variant::Variant, R: MoveRecord>(
         &self,
         pos: &Position<V>,
-        accumulator_stack: &mut AccumulatorStack,
+        accumulator_stack: &mut AccumulatorStack<R>,
         cache: &mut AccumulatorCaches,
         output: &'a mut MaybeUninit<Aligned<[u8; OUTPUT_DIMENSIONS]>>,
         nnz_info: &mut NnzInfo,

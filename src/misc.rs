@@ -304,6 +304,36 @@ pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
+/// A 64-bit hash of `data`, Stockfish's hash_bytes (MurmurHash64A's
+/// mixing), the same on every platform and run.
+pub fn hash_bytes(data: &[u8]) -> u64 {
+    const M: u64 = 0xc6a4_a793_5bd1_e995;
+    const R: u32 = 47;
+
+    let mut h = (data.len() as u64).wrapping_mul(M);
+    let (chunks, rest) = data.as_chunks::<8>();
+    for &chunk in chunks {
+        let mut k = u64::from_le_bytes(chunk);
+        k = k.wrapping_mul(M);
+        k ^= k >> R;
+        k = k.wrapping_mul(M);
+        h ^= k;
+        h = h.wrapping_mul(M);
+    }
+    if !rest.is_empty() {
+        let mut k = 0u64;
+        for &byte in rest.iter().rev() {
+            k = (k << 8) | u64::from(byte);
+        }
+        h ^= k;
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> R;
+    h = h.wrapping_mul(M);
+    h ^= h >> R;
+    h
+}
+
 /// The number of threads the system can run at once.
 pub fn get_hardware_concurrency() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)

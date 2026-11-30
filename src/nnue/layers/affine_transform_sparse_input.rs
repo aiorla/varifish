@@ -1,6 +1,7 @@
 //! A fully connected layer (aka affine transform) with block sparse input:
 //! the transformed features, mostly zero, which it reads only where the
-//! feature transformer recorded non-zero chunks of four.
+//! feature transformer recorded non-zero chunks of four, or, with SSE2
+//! alone, at the non-zero pairs of inputs it finds itself.
 //!
 //! A translation into Rust, modified for varifish in 2026, of Stockfish's
 //! `nnue/layers/affine_transform_sparse_input.h`: Stockfish, a UCI chess
@@ -38,10 +39,12 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
     pub const PADDED_INPUT_DIMENSIONS: usize = ceil_to_multiple(IN, MAX_SIMD_WIDTH);
 
     /// The inputs read at a time, in chunks of 4 where the layer reads only
-    /// the non-zero chunks, one at a time otherwise, when the weights stay
-    /// in their order.
-    #[cfg(sparse_input)]
+    /// the non-zero chunks, in pairs with SSE2 alone, one at a time
+    /// otherwise, when the weights stay in their order.
+    #[cfg(record_nnz)]
     const CHUNK_SIZE: usize = 4;
+    #[cfg(all(sparse_input, not(record_nnz)))]
+    const CHUNK_SIZE: usize = 2;
 
     #[cfg(sparse_input)]
     const NUM_ACCUMS: usize = OUT / OUTPUT_SIMD_WIDTH;
@@ -194,7 +197,7 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
                 }
             }
 
-            #[cfg(not(use_avx512))]
+            #[cfg(all(record_nnz, not(use_avx512)))]
             {
                 const { assert!(L1.is_multiple_of(256)) };
 
@@ -286,27 +289,6 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
                         }
                     }
 
-                    // The same with SSE2 alone, whose weights widen by
-                    // interleaving each with a byte of its sign.
-                    #[cfg(all(use_sse2, not(use_ssse3)))]
-                    while bits != 0 {
-                        let i = pop_lsb(&mut bits);
-                        let zero = _mm_setzero_si128();
-                        let inputs = _mm_unpacklo_epi8(input_at(i), zero);
-                        let first = _mm_shuffle_epi32::<0x00>(inputs);
-                        let last = _mm_shuffle_epi32::<0x55>(inputs);
-                        let col = column(base + i);
-                        for l in 0..Self::NUM_ACCUMS {
-                            let weights = vec_load_in(col.add(l * IN_VEC));
-                            let sign = _mm_cmpgt_epi8(zero, weights);
-                            let sum = _mm_add_epi32(
-                                _mm_madd_epi16(first, _mm_unpacklo_epi8(weights, sign)),
-                                _mm_madd_epi16(last, _mm_unpackhi_epi8(weights, sign)),
-                            );
-                            acc[l] = _mm_add_epi32(acc[l], sum);
-                        }
-                    }
-
                     #[cfg(not(any(use_neon_dotprod, widening_dot)))]
                     while bits != 0 {
                         let i = pop_lsb(&mut bits);
@@ -324,6 +306,43 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
                         vec_add_32(acc[l], acc[l + Self::NUM_ACCUMS]),
                         acc[l + 2 * Self::NUM_ACCUMS],
                     );
+                }
+            }
+
+            // With SSE2 alone, the non-zero pairs of inputs, each pair taking
+            // the dot product of words with its two inputs' weights of four
+            // outputs, interleaved with a byte of their sign to widen them.
+            // Both input bytes are at most 127, so packing a pair as a signed
+            // word keeps it positive if either input is nonzero.
+            #[cfg(all(sparse_input, not(record_nnz)))]
+            {
+                const { assert!(IN.is_multiple_of(32)) };
+                let _ = nnz_info;
+                let zero = _mm_setzero_si128();
+                for base in (0..IN).step_by(32) {
+                    let x = input.as_ptr().add(base).cast::<__m128i>();
+                    let pairs = _mm_packs_epi16(_mm_loadu_si128(x), _mm_loadu_si128(x.add(1)));
+                    let mut bits =
+                        u64::from(!(_mm_movemask_epi8(_mm_cmpeq_epi8(pairs, zero)) as u16));
+                    while bits != 0 {
+                        let i = base + 2 * crate::bitboard::lowest_bit(bits) as usize;
+                        bits &= bits - 1;
+                        let pair = u32::from(input[i]) | u32::from(input[i + 1]) << 16;
+                        let inputs = _mm_set1_epi32(pair as i32);
+                        let row = column(i / 2);
+                        for o in 0..OUT / 8 {
+                            let w = vec_load_in(row.add(o * IN_VEC));
+                            let signs = _mm_cmpgt_epi8(zero, w);
+                            acc[2 * o] = _mm_add_epi32(
+                                acc[2 * o],
+                                _mm_madd_epi16(inputs, _mm_unpacklo_epi8(w, signs)),
+                            );
+                            acc[2 * o + 1] = _mm_add_epi32(
+                                acc[2 * o + 1],
+                                _mm_madd_epi16(inputs, _mm_unpackhi_epi8(w, signs)),
+                            );
+                        }
+                    }
                 }
             }
 

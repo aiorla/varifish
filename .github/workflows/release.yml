@@ -1,9 +1,12 @@
 # For a version's tag (v0.1.0, say), builds varifish for Linux, Windows and
-# macOS, for each ARCH of Stockfish's releases that its Makefile takes, with
-# the default network embedded, and attaches the archives to a draft
-# release, to be checked and published by hand. The variants' networks are
-# not included: the release `networks` has them. The Linux builds for x86-64-avx2
-# and x86-64-bmi2 are laid out by BOLT, as `make bolt` does.
+# macOS and attaches the archives to a draft release, to be checked and
+# published by hand. Linux and Windows on x86-64 and Linux on 64-bit ARM get
+# one universal binary each, as Stockfish's releases do: it holds the build
+# of every ARCH of Stockfish's releases that the Makefile takes and runs the
+# fastest the processor has. The binaries embed no network and the archives
+# carry none: the release `networks` has every variant's, chess's included.
+# On Linux x86-64, BOLT lays out the x86-64-avx2 and x86-64-bmi2 builds'
+# code, as `make bolt` does.
 name: release
 on:
   push:
@@ -26,26 +29,12 @@ jobs:
       fail-fast: false
       matrix:
         # The Linux binaries need glibc 2.34 or later, whichever Ubuntu
-        # builds them. A build's bench runs where the runner surely has its
-        # instructions.
+        # builds them.
         include:
-          - { os: ubuntu-24.04, platform: linux, arch: x86-64, bench: true }
-          - { os: ubuntu-24.04, platform: linux, arch: x86-64-sse41-popcnt, bench: true }
-          - { os: ubuntu-24.04, platform: linux, arch: x86-64-avx2, bench: true, bolt: true }
-          - { os: ubuntu-24.04, platform: linux, arch: x86-64-bmi2, bench: true, bolt: true }
-          - { os: ubuntu-24.04, platform: linux, arch: x86-64-avx512 }
-          - { os: ubuntu-24.04, platform: linux, arch: x86-64-vnni512 }
-          - { os: ubuntu-24.04, platform: linux, arch: x86-64-avx512icl }
-          - { os: ubuntu-24.04-arm, platform: linux, arch: armv8, bench: true }
-          - { os: ubuntu-24.04-arm, platform: linux, arch: armv8-dotprod, bench: true }
-          - { os: windows-latest, platform: windows, arch: x86-64, bench: true }
-          - { os: windows-latest, platform: windows, arch: x86-64-sse41-popcnt, bench: true }
-          - { os: windows-latest, platform: windows, arch: x86-64-avx2, bench: true }
-          - { os: windows-latest, platform: windows, arch: x86-64-bmi2, bench: true }
-          - { os: windows-latest, platform: windows, arch: x86-64-avx512 }
-          - { os: windows-latest, platform: windows, arch: x86-64-vnni512 }
-          - { os: windows-latest, platform: windows, arch: x86-64-avx512icl }
-          - { os: macos-latest, platform: macos, arch: apple-silicon, bench: true }
+          - { os: ubuntu-24.04, name: linux-x86-64, arch: x86-64-universal, bolt: true }
+          - { os: ubuntu-24.04-arm, name: linux-arm64, arch: arm64-universal }
+          - { os: windows-latest, name: windows-x86-64, arch: x86-64-universal }
+          - { os: macos-latest, name: macos-apple-silicon, arch: apple-silicon }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -62,37 +51,38 @@ jobs:
       - name: LLVM's BOLT, where the build is laid out by it
         if: matrix.bolt
         run: sudo apt-get update && sudo apt-get install -y bolt-20
-      - run: make ${{ matrix.bolt && 'bolt' || 'build' }} ARCH=${{ matrix.arch }}
+      - run: make -j4 ${{ matrix.bolt && 'bolt' || 'build' }} ARCH=${{ matrix.arch }}
+      - name: The variants' networks, for the benches
+        run: make net
       - name: The binary's name
         run: |
           if [ "$RUNNER_OS" = Windows ]; then exe=varifish.exe; else exe=varifish; fi
           echo "exe=$exe" >> "$GITHUB_ENV"
-      - name: Its bench, the same on every platform
-        if: matrix.bench
+      # Each variant's bench, the same on every platform, on each build the
+      # binary holds that the runner's processor has, and on the one it
+      # chooses.
+      - name: The benches
         run: |
-          ./"$exe" bench 2>&1 | tee bench.txt
-          grep -q "^Nodes searched  : 1210779$" bench.txt
-      - name: Atomic's bench too, where BOLT moved the code
-        if: matrix.bolt
-        run: |
-          printf 'setoption name UCI_Variant value atomic\nsetoption name EvalFile value %s\nbench\nquit\n' \
-            nets/atomic-b0d279b9e021.nnue | ./"$exe" 2>&1 | tee atomic.txt
-          grep -q "^Nodes searched  : 335537$" atomic.txt
-      - name: Three-check's, Crazyhouse's and Antichess's benches, which BOLT moved too
-        if: matrix.bolt
-        run: |
-          printf 'setoption name UCI_Variant value 3check\nsetoption name EvalFile value %s\nbench\nquit\n' \
-            nets/3check-ae396b7e8123.nnue | ./"$exe" 2>&1 | tee 3check.txt
-          grep -q "^Nodes searched  : 123759$" 3check.txt
-          printf 'setoption name UCI_Variant value crazyhouse\nsetoption name EvalFile value %s\nbench\nquit\n' \
-            nets/crazyhouse-b39a7a9b9831.nnue | ./"$exe" 2>&1 | tee crazyhouse.txt
-          grep -q "^Nodes searched  : 378665$" crazyhouse.txt
-          printf 'setoption name UCI_Variant value antichess\nsetoption name EvalFile value %s\nbench\nquit\n' \
-            nets/antichess-64def68f336c.nnue | ./"$exe" 2>&1 | tee antichess.txt
-          grep -q "^Nodes searched  : 3011693$" antichess.txt
+          bench() { # the build (none: the binary's choice), the variant, its network, the nodes
+            { [ "$2" = chess ] || echo "setoption name UCI_Variant value $2"
+              printf 'setoption name EvalFile value nets/%s\nbench\nquit\n' "$3"; } |
+              VARIFISH_ARCH=$1 ./"$exe" > bench.txt 2>&1
+            grep -q "^Nodes searched  : $4$" bench.txt || { cat bench.txt; exit 1; }
+            echo "${1:-chosen} $2: $4 nodes"
+          }
+          for build in $(make -s universal-arches ARCH=${{ matrix.arch }}) ""; do
+            if [ -n "$build" ] && ! VARIFISH_ARCH=$build ./"$exe" quit > /dev/null 2>&1; then
+              echo "$build: not on this processor"; continue
+            fi
+            bench "$build" chess chess-684d0e60e71d.nnue 1664096
+            bench "$build" atomic atomic-b0d279b9e021.nnue 439366
+            bench "$build" 3check 3check-ae396b7e8123.nnue 252605
+            bench "$build" crazyhouse crazyhouse-b39a7a9b9831.nnue 407219
+            bench "$build" antichess antichess-64def68f336c.nnue 1905950
+          done
       - name: The archive, with the license, the authors and the guide
         run: |
-          name=varifish-$GITHUB_REF_NAME-${{ matrix.platform }}-${{ matrix.arch }}
+          name=varifish-$GITHUB_REF_NAME-${{ matrix.name }}
           mkdir "$name"
           cp "$exe" LICENSE AUTHORS README.md "$name"/
           if [ "$RUNNER_OS" = Windows ]; then

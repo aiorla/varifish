@@ -345,7 +345,10 @@ pub struct StateInfo<V: Variant = Chess> {
     pub non_pawn_key: [Key; COLOR_NB],
     pub non_pawn_material: [Value; COLOR_NB],
     pub rule50: i32,
-    pub plies_from_null: i32,
+    /// The plies back to the last irreversible move or null move, the window
+    /// where a repetition can occur: the plies since the last null move
+    /// alone in Crazyhouse, whose captures and drops can be undone.
+    pub rep_window: i32,
     pub castling_rights: CastlingRights,
     pub ep_square: Square,
 
@@ -774,7 +777,7 @@ impl<V: Variant> Position<V> {
         // wrong or missing castling rights are common, they are not validated
         // strictly, but rights that cannot apply are dropped.
         let mut num_castling_rights = 0;
-        while let Some(mut token) = ss.get() {
+        while let Some(token) = ss.get() {
             if is_space(token) {
                 break;
             }
@@ -788,69 +791,50 @@ impl<V: Variant> Position<V> {
                 return error("Invalid FEN. Maximum of 4 castling rights can be specified.");
             }
 
-            let mut rsq = Square::NONE;
-            let mut ksq = Square::NONE;
+            let upper = token.to_ascii_uppercase();
+            if upper != b'K' && upper != b'Q' && !(b'A'..=b'H').contains(&upper) {
+                return error(format!(
+                    "Invalid FEN. Expected castling rights. Got: {}",
+                    token as char
+                ));
+            }
+
+            if V::ANTICHESS {
+                continue;
+            }
+
             let c = if token.is_ascii_lowercase() {
                 BLACK
             } else {
                 WHITE
             };
-            let rook = make_piece(c, ROOK);
-            let king = make_piece(c, KING);
 
-            token = token.to_ascii_uppercase();
-
-            if V::ANTICHESS {
-                if token == b'K' || token == b'Q' || (b'A'..=b'H').contains(&token) {
-                    continue;
-                }
-                return error(format!(
-                    "Invalid FEN. Expected castling rights. Got: {}",
-                    token as char
-                ));
+            // Castling rights keep the king between files B and G, on its
+            // first rank. In Atomic the side to move may have lost it.
+            if !self.has_king(c) {
+                continue;
+            }
+            let ksq = self.king_square(c);
+            if ksq.relative_rank(c) != RANK_1 || ksq.file() == FILE_A || ksq.file() == FILE_H {
+                continue;
             }
 
-            if token == b'K' || token == b'Q' {
-                // The first rook from the corner, then the king, which castling
-                // rights keep between files B and G.
-                let dir: Direction = if token == b'K' { -1 } else { 1 };
-                let mut sq = (if token == b'K' {
-                    Square::H1
-                } else {
-                    Square::A1
-                })
-                .relative(c);
-                for _ in 0..7 {
-                    let pc = self.piece_on(sq);
-                    if pc == king {
-                        ksq = sq;
-                        break;
-                    } else if pc == rook && rsq == Square::NONE {
-                        rsq = sq;
-                    }
-                    sq += dir;
-                }
-            } else if token.is_ascii_uppercase() && token <= b'H' {
-                let rsq_candidate = Square::new(token - b'A', relative_rank(c, RANK_1));
-                if self.piece_on(rsq_candidate) == rook {
-                    rsq = rsq_candidate;
-                }
-                // Castling rights keep the king between files B and G, on its
-                // first rank. In Atomic the side to move may have lost it.
-                if self.has_king(c) {
-                    let sq = self.king_square(c);
-                    if sq.relative_rank(c) == RANK_1 && (FILE_B..=FILE_G).contains(&sq.file()) {
-                        ksq = sq;
-                    }
-                }
+            // The rook of K or Q is the first from the corner.
+            let mut rooks = self.pieces_cpt(c, ROOK);
+            if upper == b'K' {
+                rooks &= between_bb(ksq, Square::H1.relative(c));
+            } else if upper == b'Q' {
+                rooks &= between_bb(ksq, Square::A1.relative(c));
             } else {
-                return error(format!(
-                    "Invalid FEN. Expected castling rights. Got: {}",
-                    token as char
-                ));
+                rooks &= square_bb(Square::new(upper - b'A', relative_rank(c, RANK_1)));
             }
 
-            if ksq != Square::NONE && rsq != Square::NONE {
+            if rooks.any() {
+                let rsq = if upper == b'K' {
+                    rooks.msb()
+                } else {
+                    rooks.lsb()
+                };
                 self.set_castling_right(c, rsq, &mut st);
             }
         }
@@ -1381,7 +1365,7 @@ impl<V: Variant> Position<V> {
         }
 
         st.key ^= ZOBRIST.side;
-        st.plies_from_null = 0;
+        st.rep_window = 0;
         st.captured_piece = NO_PIECE;
         st.piece_placement = self.st().piece_placement;
 
@@ -1467,11 +1451,7 @@ impl<V: Variant> Position<V> {
     /// move (or since the last null move in Crazyhouse).
     pub fn has_repeated(&self) -> bool {
         let mut idx = self.states.len() - 1;
-        let mut end = if V::CRAZYHOUSE {
-            self.st().plies_from_null
-        } else {
-            self.st().rule50.min(self.st().plies_from_null)
-        };
+        let mut end = self.st().rep_window;
         while end >= 4 {
             if self.states[idx].repetition != 0 {
                 return true;
@@ -1486,11 +1466,7 @@ impl<V: Variant> Position<V> {
     /// matching `is_draw` over all legal moves.
     pub fn upcoming_repetition(&self, ply: i32) -> bool {
         let st = self.st();
-        let end = if V::CRAZYHOUSE {
-            st.plies_from_null
-        } else {
-            st.rule50.min(st.plies_from_null)
-        };
+        let end = st.rep_window;
 
         if end < 3 {
             return false;
@@ -2548,7 +2524,7 @@ impl<V: Variant> Position<V> {
         // The ply counters; rule50 is reset below for captures and pawn moves.
         self.game_ply += 1;
         st.rule50 += 1;
-        st.plies_from_null += 1;
+        st.rep_window += 1;
 
         let Dirties {
             dirty_piece: dp,
@@ -2638,7 +2614,11 @@ impl<V: Variant> Position<V> {
             let remaining = self.piece_count[captured.idx()] - (m.type_of() != EN_PASSANT) as i32;
             st.material_key ^= ZOBRIST.psq[captured.idx()][(8 + remaining) as usize & 63];
 
+            // Reset rule 50 counter
             st.rule50 = 0;
+            if !V::CRAZYHOUSE {
+                st.rep_window = 0;
+            }
         } else {
             dp.remove_sq = Square::NONE;
         }
@@ -2714,7 +2694,11 @@ impl<V: Variant> Position<V> {
 
             st.pawn_key ^= ZOBRIST.psq[pc.idx()][from.idx()] ^ ZOBRIST.psq[pc.idx()][to.idx()];
 
+            // Reset rule 50 draw counter
             st.rule50 = 0;
+            if !V::CRAZYHOUSE {
+                st.rep_window = 0;
+            }
         } else {
             let keys = ZOBRIST.psq[pc.idx()][from.idx()] ^ ZOBRIST.psq[pc.idx()][to.idx()];
             st.non_pawn_key[us.idx()] ^= keys;
@@ -2766,11 +2750,7 @@ impl<V: Variant> Position<V> {
         // occur since the last irreversible move. The piece placement, in
         // addition to the key, makes it exact.
         st.repetition = 0;
-        let end = if V::CRAZYHOUSE {
-            st.plies_from_null
-        } else {
-            st.rule50.min(st.plies_from_null)
-        };
+        let end = st.rep_window;
         if end >= 4 {
             let n = self.states.len();
             let mut i = 4;

@@ -90,7 +90,8 @@ impl K32H3 {
 }
 
 /// The block of `perspective`'s features in a position of any variant: the
-/// blocks count pieces only, which Atomic's network shares with chess's.
+/// blocks count pieces only, shared by chess, Atomic, Three-check and
+/// Crazyhouse.
 #[inline(always)]
 pub fn block_of<V: Variant>(pos: &Position<V>, perspective: Color) -> usize {
     if pos.count(!perspective, QUEEN) != 0 {

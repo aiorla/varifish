@@ -12,15 +12,13 @@ use std::mem::MaybeUninit;
 
 use crate::memory::LargePageBox;
 use crate::nnue::accumulator::{AccumulatorCaches, AccumulatorStack};
-use crate::nnue::architecture::{L1, L2, L3, NetworkArchitecture};
-use crate::nnue::common::{Aligned, OUTPUT_SCALE, Reader, VERSION, write_i16s, write_u32};
+use crate::nnue::architecture::{L1, NetworkArchitecture};
+use crate::nnue::common::{Aligned, OUTPUT_SCALE};
 use crate::nnue::eval_file::NetworkFile;
-use crate::nnue::feature_transformer::{
-    FeatureTransformer, INPUT_DIMENSIONS, INVERSE_PACKUS_EPI16_ORDER, PACKUS_EPI16_ORDER, permute,
-};
+use crate::nnue::feature_transformer::FeatureTransformer;
 use crate::nnue::network::{
-    LAYER_STACK_TABLE_HASH, read_hash, read_header, read_layer_stack_table_n,
-    write_layer_stack_table_n,
+    LAYER_STACK_TABLE_HASH, NnueEvalTrace, read_extra_bias_body, size_and_dimensions_with_extra,
+    write_extra_bias_body,
 };
 use crate::nnue::nnz_helper::NnzInfo;
 use crate::position::{CHECK_STATES, Position};
@@ -41,13 +39,6 @@ const CHECK_BIASES_HASH: u32 = THREE_CHECK_HASH ^ (CHECK_STATES as u32 * L1 as u
 /// remaining-check states.
 pub const RAW_LAYER_STACKS: usize = 4 * 4 * CHECK_STATES;
 pub const LAYER_STACKS: usize = RAW_LAYER_STACKS;
-
-/// Evaluation by each stored layer stack of a Three-check network, for `eval`.
-pub struct ThreeCheckEvalTrace {
-    pub positional: [Value; LAYER_STACKS],
-    pub correct_bucket: usize,
-    pub layer_stacks: usize,
-}
 
 /// Three-check's dedicated SFNNv20 network.
 pub struct ThreeCheckNetwork {
@@ -91,78 +82,34 @@ impl ThreeCheckNetwork {
 
     /// Reads a Three-check SFNNv20 network file and its description.
     pub fn read(bytes: &[u8]) -> Option<(LargePageBox<ThreeCheckNetwork>, Vec<u8>)> {
-        let mut reader = Reader::new(bytes);
-        let (hash_value, description) = read_header(&mut reader)?;
-        if hash_value != Self::HASH {
-            return None;
-        }
-
         let mut network = Self::zeroed();
         let net = &mut *network;
-        let stored = read_layer_stack_table_n(
-            &mut reader,
+        let description = read_extra_bias_body(
+            bytes,
+            Self::HASH,
+            CHECK_BIASES_HASH,
             &mut net.layer_stack_fallback,
             &mut net.layer_stack_index,
-            LAYER_STACKS,
+            &mut net.stored_layer_stacks,
+            &mut net.feature_transformer,
+            &mut net.check_biases,
+            &mut net.network,
         )?;
-        net.stored_layer_stacks = stored;
-
-        if !read_hash(&mut reader, FeatureTransformer::get_hash_value())
-            || !network.feature_transformer.read_parameters(&mut reader)
-        {
-            return None;
-        }
-        if !read_hash(&mut reader, CHECK_BIASES_HASH) {
-            return None;
-        }
-        for bias in &mut network.check_biases {
-            reader.read_i16s(&mut bias.0);
-            permute(&mut bias.0, &PACKUS_EPI16_ORDER);
-        }
-        if !reader.good() {
-            return None;
-        }
-
-        for stack in &mut network.network[..stored] {
-            if !read_hash(&mut reader, NetworkArchitecture::get_hash_value())
-                || !stack.read_parameters(&mut reader)
-            {
-                return None;
-            }
-        }
-
-        (reader.good() && reader.at_end()).then_some((network, description))
+        Some((network, description))
     }
 
     /// Writes the network in its file format with `description`.
     pub fn write(&self, description: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        write_u32(&mut out, VERSION);
-        write_u32(&mut out, Self::HASH);
-        write_u32(&mut out, description.len() as u32);
-        out.extend_from_slice(description);
-
-        write_layer_stack_table_n(
-            &mut out,
+        write_extra_bias_body(
+            description,
+            Self::HASH,
+            CHECK_BIASES_HASH,
             self.stored_layer_stacks,
             &self.layer_stack_fallback,
-        );
-
-        write_u32(&mut out, FeatureTransformer::get_hash_value());
-        self.feature_transformer.write_parameters(&mut out);
-
-        write_u32(&mut out, CHECK_BIASES_HASH);
-        for bias in &self.check_biases {
-            let mut unpermuted = bias.0;
-            permute(&mut unpermuted, &INVERSE_PACKUS_EPI16_ORDER);
-            write_i16s(&mut out, &unpermuted);
-        }
-
-        for stack in &self.network[..self.stored_layer_stacks] {
-            write_u32(&mut out, NetworkArchitecture::get_hash_value());
-            stack.write_parameters(&mut out);
-        }
-        out
+            &self.feature_transformer,
+            &self.check_biases,
+            &self.network,
+        )
     }
 
     /// Evaluates `pos` (which is neither in check nor terminal) from the side
@@ -201,7 +148,7 @@ impl ThreeCheckNetwork {
         pos: &Position<ThreeCheck>,
         accumulator_stack: &mut AccumulatorStack,
         cache: &mut AccumulatorCaches,
-    ) -> ThreeCheckEvalTrace {
+    ) -> NnueEvalTrace<LAYER_STACKS> {
         let mut transformed_features = MaybeUninit::<Aligned<[u8; L1]>>::uninit();
         let mut nnz_info = NnzInfo::new();
 
@@ -222,7 +169,7 @@ impl ThreeCheckNetwork {
         );
 
         let layer_stacks = self.stored_layer_stacks;
-        ThreeCheckEvalTrace {
+        NnueEvalTrace {
             positional: std::array::from_fn(|bucket| {
                 if bucket < layer_stacks {
                     self.network[bucket].propagate(transformed_features, &nnz_info) / OUTPUT_SCALE
@@ -267,50 +214,29 @@ impl NetworkFile for ThreeCheckNetwork {
         "Three-check FullThreats+PP_3Wide+K32H3+Checks SFNNv20 "
     }
 
-    fn download_url() -> String {
-        format!(
-            "https://github.com/aiorla/varifish/releases/download/networks/{}",
-            Self::DEFAULT_NAME
-        )
-    }
-
     fn size_and_dimensions(&self) -> String {
-        let size = (size_of::<FeatureTransformer>()
-            + size_of::<[Aligned<[i16; L1]>; CHECK_STATES]>()
-            + self.stored_layer_stacks * size_of::<NetworkArchitecture>())
-            / (1024 * 1024);
-        let stacks = self.stored_layer_stacks;
-        format!("({size}MiB, ({INPUT_DIMENSIONS}, {L1}, {L2}, {L3}, 1) x {stacks})")
+        size_and_dimensions_with_extra::<CHECK_STATES>(self.stored_layer_stacks)
     }
 }
 
-/// Per-thread accumulator caches for Three-check, wrapping chess's Finny
-/// tables so both dedicated Three-check networks and the chess bootstrap
-/// network share the same cache structure.
-#[repr(transparent)]
-pub struct ThreeCheckCaches(pub AccumulatorCaches);
-
-impl crate::nnue::Caches for ThreeCheckCaches {
-    type Network = ThreeCheckNetwork;
-
+impl crate::nnue::Caches<ThreeCheckNetwork> for AccumulatorCaches {
     fn new(network: Option<&ThreeCheckNetwork>) -> LargePageBox<Self> {
-        // SAFETY: zero bytes make entries, which clear() initializes.
-        let mut caches = unsafe { LargePageBox::<ThreeCheckCaches>::zeroed() };
+        let mut caches = AccumulatorCaches::empty();
         if let Some(network) = network {
-            caches.clear(network);
+            caches.clear_with_biases(&network.feature_transformer.biases.0);
         }
         caches
     }
 
     fn clear(&mut self, network: &ThreeCheckNetwork) {
-        self.0
-            .clear_with_biases(&network.feature_transformer.biases.0);
+        self.clear_with_biases(&network.feature_transformer.biases.0);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nnue::common::Reader;
     use crate::nnue::network::Network as ChessNetwork;
     use crate::position::START_FEN;
 
@@ -322,7 +248,7 @@ mod tests {
         let bytes = net.write(b"three-check test");
 
         // Must not parse as a chess network.
-        assert!(ChessNetwork::read(&bytes).is_none());
+        assert!(<ChessNetwork>::read(&bytes).is_none());
 
         let (read, desc) = ThreeCheckNetwork::read(&bytes).unwrap();
         assert_eq!(desc, b"three-check test");
@@ -338,7 +264,7 @@ mod tests {
         assert!(ThreeCheckNetwork::read(&extra).is_none());
 
         // A chess network file must not parse as a Three-check network.
-        let chess_bytes = ChessNetwork::zeroed_with_stacks(1).write(b"chess");
+        let chess_bytes = <ChessNetwork>::zeroed_with_stacks(1).write(b"chess");
         assert!(ThreeCheckNetwork::read(&chess_bytes).is_none());
     }
 

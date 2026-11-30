@@ -5,14 +5,10 @@
 //! `timeman.h` and `timeman.cpp`: Stockfish, a UCI chess playing engine
 //! derived from Glaurung 2.1, Copyright (C) 2004-2026 The Stockfish developers
 //! (see AUTHORS), under the GNU General Public License, version 3 or later.
-//! Atomic manages its time as Atomic-Stockfish
-//! (https://github.com/Belzedar94/Atomic-Stockfish) does, which forked
-//! Stockfish before its latest changes here.
 
 use crate::misc::{TimePoint, max_f64, min_f64, mul_add, now};
 use crate::search::{LimitsType, SearchOptions};
 use crate::types::*;
-use crate::variant::Variant;
 
 const NO_BOUND: TimePoint = TimePoint::MAX / 2;
 
@@ -84,7 +80,7 @@ impl TimeManagement {
     ///
     /// 1. x basetime (+ z increment)
     /// 2. x moves in y seconds (+ z increment)
-    pub fn init<V: Variant>(
+    pub fn init(
         &mut self,
         limits: &mut LimitsType,
         us: Color,
@@ -102,9 +98,7 @@ impl TimeManagement {
         self.start_time = limits.start_time;
         self.use_nodes_time = npmsec != 0;
 
-        // Atomic-Stockfish leaves movetime in milliseconds, which 'nodes as
-        // time' then compares with the nodes searched
-        if !V::ATOMIC && self.use_nodes_time {
+        if self.use_nodes_time {
             limits.movetime *= npmsec;
         }
 
@@ -126,8 +120,7 @@ impl TimeManagement {
                 // increment (both are in milliseconds)
                 self.available_nodes = npmsec * limits.time[us];
                 self.cyclic_budget = npmsec * (limits.time[us] - limits.inc[us]);
-            } else if !V::ATOMIC
-                && limits.movestogo > 0
+            } else if limits.movestogo > 0
                 && limits.movestogo > self.previous_moves_to_go
                 && self.cyclic_budget > 0
             {
@@ -146,12 +139,7 @@ impl TimeManagement {
         // These numbers are used where multiplications, divisions, or
         // comparisons with constants are involved.
         let scale_factor = if self.use_nodes_time { npmsec } else { 1 };
-        let scaled_time = limits.time[us] / scale_factor;
-        let scaled_time = if V::ATOMIC {
-            scaled_time
-        } else {
-            scaled_time.max(1)
-        };
+        let scaled_time = (limits.time[us] / scale_factor).max(1);
 
         // Maximum move horizon
         let mut mtg = if limits.movestogo != 0 {
@@ -161,9 +149,8 @@ impl TimeManagement {
         };
 
         // If less than one second, gradually reduce mtg. In cyclic time
-        // controls we keep the actual movestogo as horizon, which Atomic
-        // does not.
-        if scaled_time < 1000 && (V::ATOMIC || limits.movestogo == 0) {
+        // controls we keep the actual movestogo as horizon.
+        if scaled_time < 1000 && limits.movestogo == 0 {
             mtg = (scaled_time as f64 * 0.05) as i32;
         }
 
@@ -223,8 +210,7 @@ impl TimeManagement {
         //   our not. This leads to a unnecessary big decrease in time usage
         //   which favors blunders.
         // Warning: don't remove this conditions.
-        // Atomic does not decrease it.
-        if !V::ATOMIC && !self.use_nodes_time && limits.movestogo != 1 {
+        if !self.use_nodes_time && limits.movestogo != 1 {
             let time_advantage = (limits.time[us] - limits.time[them]) as f64
                 / (1.0 + limits.time[us] as f64 + limits.time[them] as f64);
             opt_scale *= mul_add(0.9, min_f64(time_advantage, 0.0), 1.0);

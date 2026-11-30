@@ -11,7 +11,8 @@
 
 use std::fmt::Write;
 
-use crate::nnue::atomic::{AtomicAccumulators, AtomicCaches, AtomicNetwork, sfnnv20};
+use crate::nnue::accumulator::AccumulatorCaches;
+use crate::nnue::atomic::{AtomicAccumulators, AtomicNetwork};
 use crate::nnue::eval_file::UseNnue;
 use crate::position::Position;
 use crate::types::*;
@@ -38,28 +39,18 @@ fn damp_for_rule50(v: Value, pos: &Position<Atomic>) -> Value {
 }
 
 /// The evaluation of a position with both kings, from the side to move's
-/// point of view, whose state the stack's latest state holds. The network
-/// is loaded, as searches and `eval` check first.
+/// point of view, whose state the stack's latest state holds.
 #[inline(always)]
 pub fn evaluate(
-    network: Option<&AtomicNetwork>,
+    network: &AtomicNetwork,
     pos: &Position<Atomic>,
     accumulators: &mut AtomicAccumulators,
-    caches: &mut AtomicCaches,
+    caches: &mut AccumulatorCaches,
     use_nnue: UseNnue,
 ) -> Value {
     debug_assert!(pos.has_king(WHITE) && pos.has_king(BLACK));
 
-    let network = network.expect("searches check that the network is loaded");
-    match network {
-        AtomicNetwork::Sfnnv20(network) => evaluate_sfnnv20(
-            network,
-            pos,
-            &mut accumulators.sfnnv20,
-            &mut caches.sfnnv20,
-            use_nnue,
-        ),
-    }
+    scaled(network.evaluate(pos, accumulators, caches), pos, use_nnue)
 }
 
 /// The evaluation of a network in Stockfish's design from its output: the
@@ -77,20 +68,9 @@ fn scaled(nnue: Value, pos: &Position<Atomic>, use_nnue: UseNnue) -> Value {
     v.clamp(VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1)
 }
 
-/// The evaluation by a network in Stockfish's design.
-fn evaluate_sfnnv20(
-    network: &sfnnv20::Network,
-    pos: &Position<Atomic>,
-    accumulators: &mut sfnnv20::accumulator::AccumulatorStack,
-    caches: &mut sfnnv20::accumulator::AccumulatorCaches,
-    use_nnue: UseNnue,
-) -> Value {
-    scaled(network.evaluate(pos, accumulators, caches), pos, use_nnue)
-}
-
 /// Converts a Value into Atomic-Stockfish's pawns, of 208, always keeping
-/// two decimals: the trace is Atomic-Stockfish's, which normalizes by its
-/// pawn, where the search's scores go by the win rate model.
+/// two decimals: the trace normalizes by its fixed pawn, where the search's
+/// scores go by the win rate model.
 fn format_cp_aligned_dot(v: Value, out: &mut String) {
     let pawns = (0.01 * (100 * i64::from(v) / i64::from(PAWN_VALUE)) as f64).abs();
     let sign = match v {
@@ -107,18 +87,38 @@ fn format_cp_aligned_dot(v: Value, out: &mut String) {
 /// Trace scores are from white's point of view. Positions in check are
 /// evaluated too, as Atomic-Stockfish, whose positions are never in check,
 /// evaluates them.
-pub fn trace(pos: &Position<Atomic>, network: Option<&AtomicNetwork>, use_nnue: UseNnue) -> String {
+pub fn trace(pos: &Position<Atomic>, network: &AtomicNetwork, use_nnue: UseNnue) -> String {
     if !pos.has_king(WHITE) || !pos.has_king(BLACK) {
         return "Final evaluation: none (Atomic terminal)".to_string();
     }
 
-    match network.expect("the network is verified") {
-        AtomicNetwork::Sfnnv20(network) => trace_sfnnv20(pos, network, use_nnue),
-    }
-}
+    let mut accumulators = AtomicAccumulators::new();
+    let mut caches = AccumulatorCaches::new(network);
+    let t = network.trace_evaluate(pos, &mut accumulators, &mut caches);
+    let nnue = network.evaluate(pos, &mut accumulators, &mut caches);
+    let v = scaled(nnue, pos, use_nnue);
 
-/// The lines of the network's evaluation and of the final one.
-fn trace_values(ss: &mut String, nnue: Value, v: Value, pos: &Position<Atomic>, use_nnue: UseNnue) {
+    let mut ss = String::new();
+    ss += "\nNNUE network contributions (Normalized, ";
+    ss += if pos.side_to_move() == WHITE {
+        "White to move)\n"
+    } else {
+        "Black to move)\n"
+    };
+    ss += "+------------+------------+\n";
+    ss += "|   Bucket   | Evaluation |\n";
+    ss += "+------------+------------+\n";
+    for (bucket, &positional) in t.positional[..t.layer_stacks].iter().enumerate() {
+        let _ = write!(ss, "|  {bucket:<10}|  ");
+        format_cp_aligned_dot(positional, &mut ss);
+        ss += "   |";
+        if bucket == t.correct_bucket {
+            ss += " <-- this bucket is used";
+        }
+        ss.push('\n');
+    }
+    ss += "+------------+------------+\n\n";
+
     let _ = writeln!(
         ss,
         "NNUE evaluation          {nnue:+} (side to move, internal units)"
@@ -135,39 +135,6 @@ fn trace_values(ss: &mut String, nnue: Value, v: Value, pos: &Position<Atomic>, 
         f64::from(white(v)) / f64::from(PAWN_VALUE),
         use_nnue.name()
     );
-}
-
-/// The trace of a network in Stockfish's design: the table of each stored
-/// layer stack's evaluation, and the lines of the network's output and of
-/// the final evaluation.
-fn trace_sfnnv20(pos: &Position<Atomic>, network: &sfnnv20::Network, use_nnue: UseNnue) -> String {
-    let mut accumulators = sfnnv20::accumulator::AccumulatorStack::new();
-    let mut caches = sfnnv20::accumulator::AccumulatorCaches::new(network);
-    let t = network.trace_evaluate(pos, &mut accumulators, &mut caches);
-    let nnue = network.evaluate(pos, &mut accumulators, &mut caches);
-
-    let mut ss = String::new();
-    ss += "\nNNUE network contributions (Normalized, ";
-    ss += if pos.side_to_move() == WHITE {
-        "White to move)\n"
-    } else {
-        "Black to move)\n"
-    };
-    ss += "+------------+------------+\n";
-    ss += "|   Bucket   | Evaluation |\n";
-    ss += "+------------+------------+\n";
-    for (bucket, &positional) in t.positional.iter().enumerate() {
-        let _ = write!(ss, "|  {bucket:<10}|  ");
-        format_cp_aligned_dot(positional, &mut ss);
-        ss += "   |";
-        if bucket == t.correct_bucket {
-            ss += " <-- this bucket is used";
-        }
-        ss.push('\n');
-    }
-    ss += "+------------+------------+\n\n";
-
-    trace_values(&mut ss, nnue, scaled(nnue, pos, use_nnue), pos, use_nnue);
     ss
 }
 

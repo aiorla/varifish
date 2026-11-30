@@ -1,10 +1,13 @@
 // varifish in a worker of its own, for a page that speaks to the engine only
 // by messages: started as a module worker from the folder that web/build.sh
-// fills, it loads the build and the files that the build's manifest names,
-// starts the engine with varifish.js, and passes UCI between them.
+// fills, it loads the build and the files that the build's manifest names
+// for one variant, starts the engine with varifish.js, and passes UCI between
+// them.
 //
-// The page sends {load: {base, manifest, memoryMB}} once, where `base` is the
-// manifest's URL, then {command} for each UCI command. The worker answers
+// The page sends {load: {base, manifest, game, memoryMB}} once, where `base`
+// is the manifest's URL and `game` the variant whose files it loads, as
+// UCI_Variant names it, then {command} for each UCI command; the page sets
+// UCI_Variant, and EvalFile to the network's name in the manifest. The worker answers
 // {loading: what, share, bytes} as it loads "engine", "network" and
 // "tablebases", {ready: {build, ms}} once the engine reads commands, then
 // {line, stream} for each line it writes, and {exit, error} when it stops.
@@ -26,20 +29,22 @@ onmessage = ({ data }) => {
 };
 
 /** Loads the build this browser runs and the files it opens, and starts it. */
-async function load({ base, manifest, memoryMB }) {
+async function load({ base, manifest, game, memoryMB }) {
   const started = performance.now();
   if (!simd()) throw new Error('this browser has no WebAssembly SIMD, which varifish needs');
+  const gameFiles = manifest.games[game];
+  if (gameFiles === undefined) throw new Error(`this build of varifish has no network for ${game}`);
   postMessage({ loading: 'engine' });
   const build = manifest.relaxed !== undefined && relaxedSimd() ? manifest.relaxed : manifest.wasm;
   const wasm = await fetched(new URL(build, base));
 
   const files = {};
-  const { network } = manifest;
+  const { network, tables } = gameFiles;
   postMessage({ loading: 'network', share: 0, bytes: network.bytes });
   files[network.name] = await fetchedWithProgress(new URL(network.url, base), 'network', network.bytes);
   postMessage({ loading: 'tablebases' });
-  const tables = await Promise.all(manifest.tables.map(table => fetched(new URL(table.url, base))));
-  manifest.tables.forEach((table, i) => (files[table.name] = tables[i]));
+  const opened = await Promise.all(tables.map(table => fetched(new URL(table.url, base))));
+  tables.forEach((table, i) => (files[table.name] = opened[i]));
 
   engine = await start({
     wasm,

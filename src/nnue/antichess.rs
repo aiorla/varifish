@@ -2,9 +2,13 @@
 //! play (0, 1, or many kings per side, no horizontal king-mirroring):
 //!
 //! - **AntichessThreats** (60,032 features): every piece (including kings)
-//!   attacking every enemy piece (all 6 × 6 pairs, covering every forced
-//!   capture) plus friendly attacks distinguished by pawn vs. non-pawn target
-//!   (covering forced recapture links), vertically oriented per perspective.
+//!   attacking every enemy piece, told by its role (all 6 × 6 pairs, covering
+//!   every forced capture), plus friendly attacks distinguished by pawn vs.
+//!   non-pawn target (covering forced recapture links), vertically oriented
+//!   per perspective. Until 0.4.0 an enemy piece was told by its role only
+//!   where that was the attacker's own, and as a friendly one otherwise
+//!   (network D, `antichess-64def68f336c.nnue`, was trained so): those
+//!   networks carry another hash and are not read.
 //! - **PP_3Wide** (4,560 features): pawn pairs on the same or adjacent files,
 //!   vertically oriented per perspective (indices `60_032..64_592`, fitting in
 //!   `u16` alongside threats to reuse Stockfish's SIMD paired-widening-add
@@ -58,10 +62,15 @@ const _: () = assert!(DIMENSIONS == L1);
 
 /// Default filename for Antichess's dedicated SFNNv20 network, which the
 /// Makefile's `ANTICHESS_NET` names too.
-pub const EVAL_FILE_DEFAULT_NAME: &str = "antichess-64def68f336c.nnue";
+pub const EVAL_FILE_DEFAULT_NAME: &str = "antichess-9dde4091383a.nnue";
 
 /// What sets Antichess's SFNNv20 networks apart from other variants: `"Anti"`.
 pub const ANTICHESS_HASH: u32 = 0x416E_7469;
+
+/// What sets the threat inputs that tell every attacked enemy piece by its
+/// role apart from those before them, which told an enemy piece of another
+/// role than the attacker's as a friendly one: `"Foes"`.
+pub const ANTICHESS_FOES_HASH: u32 = 0x466F_6573;
 
 /// Number of output dimensions for one side.
 const HALF_DIMENSIONS: usize = L1;
@@ -220,7 +229,7 @@ const fn init_threat_luts() -> ThreatLuts {
         let mut j = 0;
         while j < PIECES.len() {
             let attacked = PIECES[j];
-            let enemy = (attacker.0 ^ attacked.0) == 8;
+            let enemy = attacker.color().0 != attacked.color().0;
             let attacked_type = attacked.type_of().0 as usize;
             let bucket = if enemy {
                 (attacked_type - PAWN.0 as usize) as u32
@@ -502,6 +511,7 @@ impl AntichessFeatureTransformer {
     pub const fn get_hash_value() -> u32 {
         combine_hash(&[
             ANTICHESS_HASH,
+            ANTICHESS_FOES_HASH,
             THREAT_AND_PAIR_DIMENSIONS as u32,
             PSQ_DIMENSIONS as u32,
         ]) ^ (HALF_DIMENSIONS as u32)
@@ -1081,6 +1091,37 @@ mod tests {
         assert!(crate::nnue::crazyhouse::CrazyhouseNetwork::read(&bytes).is_none());
     }
 
+    /// Each attacker tells what it attacks in eight ways: an enemy piece by
+    /// its role, whatever the attacker's, and one's own as a pawn or as
+    /// another piece.
+    #[test]
+    fn enemy_pieces_are_told_by_their_role() {
+        for attacker in PIECES {
+            let bases = PIECES.map(|attacked| THREAT_LUTS.lut1[attacker.idx()][attacked.idx()]);
+            let enemies: Vec<u32> = PIECES
+                .iter()
+                .zip(bases)
+                .filter(|(attacked, _)| attacked.color() != attacker.color())
+                .map(|(_, base)| base)
+                .collect();
+            let own: Vec<u32> = PIECES
+                .iter()
+                .zip(bases)
+                .filter(|(attacked, _)| attacked.color() == attacker.color())
+                .map(|(_, base)| base)
+                .collect();
+            let mut distinct = enemies.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            assert_eq!(distinct.len(), 6, "{attacker:?}");
+            assert!(enemies.iter().all(|base| !own.contains(base)));
+            let mut all = bases.to_vec();
+            all.sort_unstable();
+            all.dedup();
+            assert_eq!(all.len(), THREAT_TARGETS_PER_ATTACKER, "{attacker:?}");
+        }
+    }
+
     #[test]
     fn threat_and_psq_indices_are_in_bounds_and_color_symmetric() {
         for attacker in PIECES {
@@ -1305,5 +1346,49 @@ mod tests {
             }
         }
         assert!(checked > 5000, "{checked}");
+    }
+
+    /// varifish's values and first layers of the positions in a file, a FEN
+    /// a line, by the network of another file, hashed as provari's
+    /// `matches_the_engine` hashes its own (FNV-1a of "value layer\n" a
+    /// position, the layer in hexadecimal): provari's test values are these.
+    /// `VARIFISH_NETWORK` and `VARIFISH_FENS` name the files; a file of a few
+    /// lines has each value printed.
+    #[test]
+    #[ignore]
+    fn evaluates_positions_of_a_file() {
+        let bytes = std::fs::read(std::env::var("VARIFISH_NETWORK").unwrap()).unwrap();
+        let fens = std::fs::read_to_string(std::env::var("VARIFISH_FENS").unwrap()).unwrap();
+        let (net, _) = AntichessNetwork::read(&bytes).expect("an Antichess network");
+        let lines: Vec<&str> = fens.lines().filter(|line| !line.is_empty()).collect();
+        let (mut hash, mut positions) = (0xcbf2_9ce4_8422_2325u64, 0usize);
+        for fen in &lines {
+            let pos = Position::<Antichess>::from_fen(fen, false).unwrap();
+            let mut acc = AntichessAccumulators::new_stack();
+            let mut caches = AntichessCaches::new(Some(&net));
+            let value = net.evaluate(&pos, &mut acc, &mut caches);
+            let stm = pos.side_to_move();
+            let mut transformed = MaybeUninit::<Aligned<[u8; L1]>>::uninit();
+            let mut nnz_info = NnzInfo::default();
+            for (p, perspective) in [stm, !stm].into_iter().enumerate() {
+                ChessFeatureTransformer::transform_perspective(
+                    &acc.latest().accumulation[perspective.idx()],
+                    &mut transformed,
+                    p,
+                    &mut nnz_info,
+                );
+            }
+            // SAFETY: both halves of `transformed` were written above.
+            let layer = unsafe { &transformed.assume_init_ref().0 };
+            let layer: String = layer.iter().map(|value| format!("{value:02x}")).collect();
+            for byte in format!("{value} {layer}\n").bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            positions += 1;
+            if lines.len() <= 20 {
+                println!("{value} {fen}");
+            }
+        }
+        println!("positions {positions} hash {hash:#018x}");
     }
 }

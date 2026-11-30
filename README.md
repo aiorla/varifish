@@ -131,7 +131,7 @@ extra slash (`/QNp`), mark promoted pieces with `~`, and write drops in UCI as
 
 ### Playing Antichess
 
-1. Download `antichess-64def68f336c.nnue` from the
+1. Download `antichess-9dde4091383a.nnue` from the
    [networks release](https://github.com/aiorla/varifish/releases/tag/networks)
    and save it next to the program.
 2. Choose Antichess in a GUI that plays variants, or set the option

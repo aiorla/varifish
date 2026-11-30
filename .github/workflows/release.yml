@@ -78,7 +78,7 @@ jobs:
             bench "$build" atomic atomic-b0d279b9e021.nnue 439366
             bench "$build" 3check 3check-ae396b7e8123.nnue 252605
             bench "$build" crazyhouse crazyhouse-b39a7a9b9831.nnue 407219
-            bench "$build" antichess antichess-64def68f336c.nnue 1905950
+            bench "$build" antichess antichess-9dde4091383a.nnue 3412809
           done
       - name: The archive, with the license, the authors and the guide
         run: |

@@ -4,7 +4,7 @@
 // shares the engine's one memory, and the pool's slots and standard input
 // are shared arrays that varifish.js describes.
 
-const SUCCESS = 0, ACCES = 2, AGAIN = 6, BADF = 8, INVAL = 28, NOENT = 44, NOSYS = 52;
+const SUCCESS = 0, ACCES = 2, AGAIN = 6, BADF = 8, NOENT = 44, NOSYS = 52;
 const CHARACTER_DEVICE = 2, DIRECTORY = 3, REGULAR_FILE = 4;
 const ALL_RIGHTS = 0xffffffffffffffffn;
 const PREOPEN = 3;
@@ -25,7 +25,7 @@ onmessage = ({ data }) => {
 };
 
 function run({ module, memory, stdin, pool, slots, slot, files }) {
-  const control = new Int32Array(stdin, 0, 4); // written, read, closed, sequence
+  const control = new Int32Array(stdin, 0, 4); // written, read, unused, sequence
   const ring = new Uint8Array(stdin, 16);
   const slotsArray = new Int32Array(pool);
   const lastTid = 4 * slots;
@@ -82,7 +82,6 @@ function run({ module, memory, stdin, pool, slots, slot, files }) {
         Atomics.store(control, 1, read);
         return n;
       }
-      if (Atomics.load(control, 2)) return 0;
       Atomics.wait(control, 3, sequence);
     }
   }

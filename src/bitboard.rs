@@ -103,6 +103,17 @@ impl Bitboard {
         Square(lowest_bit(self.0) as u8)
     }
 
+    /// The least significant square of a bitboard known to be non-empty.
+    ///
+    /// # Safety
+    /// `self.0` must be non-zero.
+    #[inline(always)]
+    pub(crate) const unsafe fn lsb_unchecked(self) -> Square {
+        debug_assert!(self.0 != 0);
+        // SAFETY: caller guarantees `self.0 != 0`.
+        Square(lowest_bit_nonzero(unsafe { std::num::NonZeroU64::new_unchecked(self.0) }) as u8)
+    }
+
     /// The most significant square of a non-empty bitboard.
     #[inline(always)]
     pub const fn msb(self) -> Square {
@@ -141,10 +152,8 @@ impl Iterator for Squares {
 
     #[inline(always)]
     fn next(&mut self) -> Option<Square> {
-        if self.0 == 0 {
-            return None;
-        }
-        let s = Square(lowest_bit(self.0) as u8);
+        let nz = std::num::NonZeroU64::new(self.0)?;
+        let s = Square(lowest_bit_nonzero(nz) as u8);
         self.0 &= self.0 - 1;
         Some(s)
     }
@@ -162,6 +171,21 @@ impl IntoIterator for Bitboard {
     #[inline(always)]
     fn into_iter(self) -> Squares {
         Squares(self.0)
+    }
+}
+
+/// The index of the lowest set bit of a non-zero word, using `NonZeroU64` so
+/// LLVM knows the result is below 64 and skips zero fallbacks on targets
+/// without BMI1 `tzcnt`.
+#[inline(always)]
+pub(crate) const fn lowest_bit_nonzero(x: std::num::NonZeroU64) -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        63 ^ x.get().isolate_lowest_one().leading_zeros()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        x.trailing_zeros()
     }
 }
 

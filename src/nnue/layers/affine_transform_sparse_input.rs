@@ -150,15 +150,12 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
             #[cfg(use_avx512)]
             {
                 let nnz = nnz_info.indices();
-                let mut i = 0;
 
                 #[cfg(use_vnni)]
-                {
-                    while i + 2 < nnz.len() {
-                        let i0 = usize::from(nnz[i]);
-                        let i1 = usize::from(nnz[i + 1]);
-                        let i2 = usize::from(nnz[i + 2]);
-                        i += 3;
+                let remainder = {
+                    let (triples, remainder) = nnz.as_chunks::<3>();
+                    for &[i0, i1, i2] in triples {
+                        let (i0, i1, i2) = (usize::from(i0), usize::from(i1), usize::from(i2));
                         let in0 = vec_load_32(input.as_ptr().add(i0 * 4));
                         let in1 = vec_load_32(input.as_ptr().add(i1 * 4));
                         let in2 = vec_load_32(input.as_ptr().add(i2 * 4));
@@ -184,11 +181,13 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
                             acc[k + 2 * Self::NUM_ACCUMS],
                         );
                     }
-                }
+                    remainder
+                };
+                #[cfg(not(use_vnni))]
+                let remainder = nnz;
 
-                while i < nnz.len() {
-                    let i0 = usize::from(nnz[i]);
-                    i += 1;
+                for &i0 in remainder {
+                    let i0 = usize::from(i0);
                     let in0 = vec_load_32(input.as_ptr().add(i0 * 4));
                     let col0 = column(i0);
                     for k in 0..Self::NUM_ACCUMS {

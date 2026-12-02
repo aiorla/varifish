@@ -1122,6 +1122,41 @@ unsafe fn apply_combined_features<R: PsqRows + ?Sized, A: PsqRows + ?Sized, T: C
     }
 }
 
+/// Resolves one sign's piece-square and threat rows once before the tile loop:
+/// an optional first pair (two piece-square rows, or one piece-square row with
+/// the first threat row), the remaining threat rows in pairs, and any leftover
+/// odd row.
+#[cfg(use_paired_widening_add)]
+#[inline(always)]
+unsafe fn plan_paired_side<const N: usize>(
+    psq: [*const i8; N],
+    thr: &[u16],
+    thr_base: *const i8,
+) -> (
+    Option<(*const i8, *const i8)>,
+    &[[u16; 2]],
+    Option<*const i8>,
+) {
+    const { assert!(N <= 2) };
+    // SAFETY: every threat index is below THREAT_AND_PP_DIMENSIONS.
+    let thr_row = |index: u16| unsafe { thr_base.add(usize::from(index) * DIMENSIONS) };
+
+    let (first_pair, thr) = if N == 2 {
+        (Some((psq[0], psq[1])), thr)
+    } else if N == 1 {
+        let Some((&first, rest)) = thr.split_first() else {
+            return (None, &[], Some(psq[0]));
+        };
+        (Some((psq[0], thr_row(first))), rest)
+    } else {
+        (None, thr)
+    };
+
+    let (pairs, rest) = thr.as_chunks::<2>();
+    let odd = rest.first().map(|&last| thr_row(last));
+    (first_pair, pairs, odd)
+}
+
 /// An incremental update of one perspective's accumulation by REMOVED
 /// piece-square rows removed and ADDED added, whose addresses are found
 /// once for all the tiles.
@@ -1141,29 +1176,79 @@ fn apply_combined_counted<const REMOVED: usize, const ADDED: usize, T: ChangedTh
     let from = from_acc.as_ptr();
     let to = to_acc.as_mut_ptr();
     let psq_weights = psq_weights.as_ptr();
+    let thr_base = feature_transformer.threat_and_pp_weights.0.as_ptr();
 
     // SAFETY: the index is a feature's, whose row is in the weights.
     let row = |index: u16| unsafe { psq_weights.add(usize::from(index) * DIMENSIONS) };
     let removed_weights: [*const i8; REMOVED] = std::array::from_fn(|i| row(psq_removed[i]));
     let added_weights: [*const i8; ADDED] = std::array::from_fn(|i| row(psq_added[i]));
 
-    for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-        // SAFETY: a tile of the accumulations, and rows of the lists.
-        unsafe {
-            let mut acc = load_tile(j, from);
+    #[cfg(use_paired_widening_add)]
+    {
+        // SAFETY: all piece-square and threat row indices are in bounds.
+        let (rem_pair, rem_thr_pairs, rem_odd) =
+            unsafe { plan_paired_side(removed_weights, thr_removed.as_slice(), thr_base) };
+        let (add_pair, add_thr_pairs, add_odd) =
+            unsafe { plan_paired_side(added_weights, thr_added.as_slice(), thr_base) };
 
-            apply_combined_features(
-                j,
-                &mut acc,
-                &removed_weights,
-                thr_removed,
-                &added_weights,
-                thr_added,
-                feature_transformer,
-                psq_weights,
-            );
+        for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
+            // SAFETY: a tile of the accumulations, and rows of the lists.
+            unsafe {
+                let mut acc = load_tile(j, from);
+                let thr_tile = thr_base.add(j);
 
-            store_tile(j, to, &acc);
+                if let Some((a, b)) = rem_pair {
+                    apply_feature_pair::<-1>(&mut acc, a.add(j), b.add(j));
+                }
+                for &[first, second] in rem_thr_pairs {
+                    apply_feature_pair::<-1>(
+                        &mut acc,
+                        thr_tile.add(usize::from(first) * DIMENSIONS),
+                        thr_tile.add(usize::from(second) * DIMENSIONS),
+                    );
+                }
+                if let Some((a, b)) = add_pair {
+                    apply_feature_pair::<1>(&mut acc, a.add(j), b.add(j));
+                }
+                for &[first, second] in add_thr_pairs {
+                    apply_feature_pair::<1>(
+                        &mut acc,
+                        thr_tile.add(usize::from(first) * DIMENSIONS),
+                        thr_tile.add(usize::from(second) * DIMENSIONS),
+                    );
+                }
+                apply_odd_features(
+                    &mut acc,
+                    rem_odd.map(|p| p.add(j)),
+                    add_odd.map(|p| p.add(j)),
+                );
+
+                store_tile(j, to, &acc);
+            }
+        }
+    }
+
+    #[cfg(not(use_paired_widening_add))]
+    {
+        let thr_removed = thr_removed.as_slice();
+        let thr_added = thr_added.as_slice();
+        for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
+            // SAFETY: a tile of the accumulations, and rows of the lists.
+            unsafe {
+                let mut acc = load_tile(j, from);
+                let thr_tile = thr_base.add(j);
+
+                for &w in &removed_weights {
+                    apply_feature_single::<-1>(&mut acc, w.add(j));
+                }
+                apply_features::<-1>(&mut acc, thr_removed, thr_tile);
+                for &w in &added_weights {
+                    apply_feature_single::<1>(&mut acc, w.add(j));
+                }
+                apply_features::<1>(&mut acc, thr_added, thr_tile);
+
+                store_tile(j, to, &acc);
+            }
         }
     }
 }
@@ -1244,37 +1329,42 @@ fn apply_combined<V: crate::variant::Variant, T: ChangedThreats>(
             .all(|&i| usize::from(i) < THREAT_AND_PP_DIMENSIONS)
     );
 
-    // Dispatch once; feature counts and row addresses stay fixed across
-    // tiles.
-    let apply = if V::ATOMIC {
-        apply_combined_any::<T>
+    // Dispatch directly so each arm compiles to a direct call rather than an
+    // indirect function-pointer call.
+    macro_rules! dispatch {
+        ($f:path) => {
+            $f(
+                feature_transformer,
+                from_acc,
+                to_acc,
+                psq_added,
+                psq_removed,
+                thr_added,
+                thr_removed,
+                psq_weights,
+            )
+        };
+    }
+
+    if V::ATOMIC {
+        dispatch!(apply_combined_any::<T>);
     } else if V::CRAZYHOUSE {
         match (psq_removed.len(), psq_added.len()) {
-            (0, 1) => apply_combined_counted::<0, 1, T>,
-            (1, 0) => apply_combined_counted::<1, 0, T>,
-            (1, 1) => apply_combined_counted::<1, 1, T>,
-            (1, _) => apply_combined_counted::<1, 2, T>,
-            (_, 1) => apply_combined_counted::<2, 1, T>,
-            _ => apply_combined_counted::<2, 2, T>,
+            (0, 1) => dispatch!(apply_combined_counted::<0, 1, T>),
+            (1, 0) => dispatch!(apply_combined_counted::<1, 0, T>),
+            (1, 1) => dispatch!(apply_combined_counted::<1, 1, T>),
+            (1, _) => dispatch!(apply_combined_counted::<1, 2, T>),
+            (_, 1) => dispatch!(apply_combined_counted::<2, 1, T>),
+            _ => dispatch!(apply_combined_counted::<2, 2, T>),
         }
     } else {
         match (psq_removed.len(), psq_added.len()) {
-            (1, 1) => apply_combined_counted::<1, 1, T>,
-            (1, _) => apply_combined_counted::<1, 2, T>,
-            (_, 1) => apply_combined_counted::<2, 1, T>,
-            _ => apply_combined_counted::<2, 2, T>,
+            (1, 1) => dispatch!(apply_combined_counted::<1, 1, T>),
+            (1, _) => dispatch!(apply_combined_counted::<1, 2, T>),
+            (_, 1) => dispatch!(apply_combined_counted::<2, 1, T>),
+            _ => dispatch!(apply_combined_counted::<2, 2, T>),
         }
-    };
-    apply(
-        feature_transformer,
-        from_acc,
-        to_acc,
-        psq_added,
-        psq_removed,
-        thr_added,
-        thr_removed,
-        psq_weights,
-    );
+    }
 }
 
 #[inline(always)]

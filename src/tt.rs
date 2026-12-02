@@ -151,7 +151,9 @@ impl TTWriter<'_> {
         let shift = KEY_BITS * self.index as u32;
         let keys = self.cluster.keys.load(Relaxed);
         let key_diff = ((keys >> shift) ^ k) & KEY_MASK;
-        let entry = &self.cluster.entry[self.index];
+        debug_assert!(self.index < CLUSTER_SIZE);
+        // SAFETY: `self.index` is a private field always in `0..CLUSTER_SIZE`.
+        let entry = unsafe { self.cluster.entry.get_unchecked(self.index) };
 
         // Preserve the old ttmove if we don't have a new one
         if m != Move::none() || key_diff != 0 {
@@ -197,7 +199,9 @@ impl TTWriter<'_> {
     /// penalty.
     #[inline(always)]
     pub fn penalize(&self, penalty: i32) {
-        let entry = &self.cluster.entry[self.index];
+        debug_assert!(self.index < CLUSTER_SIZE);
+        // SAFETY: `self.index` is a private field always in `0..CLUSTER_SIZE`.
+        let entry = unsafe { self.cluster.entry.get_unchecked(self.index) };
         // Guard against racy underflows, default to "unoccupied"
         let depth8 = i32::from(entry.depth8.load(Relaxed));
         entry.depth8.store((depth8 - penalty).max(0) as u8, Relaxed);
@@ -321,7 +325,10 @@ impl TranspositionTable {
     /// of an entry is its depth minus 8 times its relative age.
     #[inline(always)]
     pub fn probe(&self, key: Key) -> (bool, TTData, TTWriter<'_>) {
-        let cluster = &self.table[self.cluster_index(key)];
+        let len = self.table.len();
+        assert!(len != 0, "probed an empty transposition table");
+        // SAFETY: `len > 0` and `mul_hi64(key, len) = floor(key * len / 2^64) < len`.
+        let cluster = unsafe { self.table.get_unchecked(mul_hi64(key, len)) };
         let tte = &cluster.entry;
         let key21 = key & KEY_MASK; // Use the low 21 bits as key inside the cluster
 
@@ -334,15 +341,19 @@ impl TranspositionTable {
         // it clear, and may set others above it.
         let matches = key_xors.wrapping_sub(KEY_LSB) & !key_xors & KEY_MSB;
 
-        if matches != 0 {
+        if let Some(matches) = std::num::NonZeroU64::new(matches) {
             const _: () = assert!(KEY_BITS == 21, "the index below assumes 21-bit keys");
             let i = ((matches.trailing_zeros() >> 4) - 1) as usize;
+            debug_assert!(i < CLUSTER_SIZE);
+            // SAFETY: `matches` is a non-zero subset of `KEY_MSB`, whose set
+            // bits are at 20, 41, and 62, mapping to `i` in `0..CLUSTER_SIZE`.
+            let entry = unsafe { tte.get_unchecked(i) };
             // This gap is the main place for read races.
             // After `read()` completes that copy is final, but may be
             // self-inconsistent.
             return (
-                tte[i].is_occupied(),
-                tte[i].read(),
+                entry.is_occupied(),
+                entry.read(),
                 TTWriter { cluster, index: i },
             );
         }

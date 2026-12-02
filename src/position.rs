@@ -332,11 +332,15 @@ impl Prefetcher for NoPrefetch {
 }
 
 /// What a move needs to be undone, and what is worked out once per position.
+/// Piece types stored in `StateInfo` (`ALL_PIECES`..=`KING`); slot 7 is unused.
+pub(super) const STATE_PIECE_TYPES: usize = KING.idx() + 1;
+
 /// Laid out in order, so that a move copies from the state before it only
-/// the bytes before `key`, as Stockfish's do_move copies the start of its
-/// StateInfo, and sets the rest.
+/// the bytes before `key` (or before `rule50` when it updates the ply counters
+/// directly), as Stockfish's do_move copies the start of its StateInfo, and
+/// sets the rest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct StateInfo<V: Variant = Chess> {
     // Copied when making a move
     pub material_key: Key,
@@ -359,10 +363,10 @@ pub struct StateInfo<V: Variant = Chess> {
     pub checkers_bb: Bitboard,
     pub blockers_for_king: [Bitboard; COLOR_NB],
     pub pinners: [Bitboard; COLOR_NB],
-    pub check_squares: [Bitboard; PIECE_TYPE_NB],
+    pub check_squares: [Bitboard; STATE_PIECE_TYPES],
     // Computed when first asked for, by threats_by: ALL_PIECES's is empty
     // until then
-    threats: [Cell<Bitboard>; PIECE_TYPE_NB],
+    threats: [Cell<Bitboard>; STATE_PIECE_TYPES],
     pub piece_placement: PiecePlacement,
 
     // What the variant keeps besides
@@ -370,27 +374,51 @@ pub struct StateInfo<V: Variant = Chess> {
 }
 
 impl<V: Variant> StateInfo<V> {
+    /// The key and material bytes before `rule50`, copied when the move writes
+    /// `rule50`, `rep_window`, `castling_rights`, and `ep_square` from `prev`
+    /// directly without overlapping stores.
+    const CARRIED_KEYS: usize = std::mem::offset_of!(StateInfo<V>, rule50);
+
     /// The bytes a move copies from the state before it.
     const CARRIED: usize = std::mem::offset_of!(StateInfo<V>, key);
 }
 
+const _: () = assert!(StateInfo::<Chess>::CARRIED_KEYS == 48);
 const _: () = assert!(StateInfo::<Chess>::CARRIED == 64);
+const _: () = assert!(size_of::<StateInfo<Chess>>() == 256);
 
 /// The states of the plies since the position was set, the current one last,
 /// and after them the slots of the states undone since, which stay states, so
 /// that a move copies into the next slot only the fields it carries over.
-#[derive(Clone)]
 struct States<V: Variant> {
     slots: Vec<StateInfo<V>>,
+    // Points to `&mut slots[len - 1]`; kept in sync on new, clone, push, pop,
+    // and grow so `last()` is a single pointer dereference.
+    cur: *mut StateInfo<V>,
     len: usize,
+}
+
+// SAFETY: `cur` always points into `self.slots`, which owns the buffer.
+unsafe impl<V: Variant> Send for States<V> {}
+
+impl<V: Variant> Clone for States<V> {
+    fn clone(&self) -> States<V> {
+        let mut slots = self.slots.clone();
+        // SAFETY: `self.len` is at least 1 and at most `slots.len()`.
+        let cur = unsafe { slots.as_mut_ptr().add(self.len - 1) };
+        States {
+            slots,
+            cur,
+            len: self.len,
+        }
+    }
 }
 
 impl<V: Variant> States<V> {
     fn new() -> States<V> {
-        States {
-            slots: vec![StateInfo::default()],
-            len: 1,
-        }
+        let mut slots = vec![StateInfo::default()];
+        let cur = slots.as_mut_ptr();
+        States { slots, cur, len: 1 }
     }
 
     #[inline(always)]
@@ -410,8 +438,19 @@ impl<V: Variant> States<V> {
     #[inline(always)]
     fn last(&self) -> &StateInfo<V> {
         debug_assert!(self.len > 0);
-        // SAFETY: `len` is never 0, as `pop` never removes the last state.
-        unsafe { &*self.slots.as_ptr().add(self.len - 1) }
+        // SAFETY: `cur` always points to `slots[len - 1]`.
+        unsafe { &*self.cur }
+    }
+
+    /// The state `plies` before the current state.
+    ///
+    /// # Safety
+    /// `plies < self.len`.
+    #[inline(always)]
+    unsafe fn back(&self, plies: usize) -> &StateInfo<V> {
+        debug_assert!(plies < self.len);
+        // SAFETY: `cur` points to `slots[len - 1]` and `plies < len`.
+        unsafe { &*self.cur.sub(plies) }
     }
 
     /// Removes the current state, which must not be the only one.
@@ -419,6 +458,8 @@ impl<V: Variant> States<V> {
     fn pop(&mut self) {
         debug_assert!(self.len > 1);
         self.len -= 1;
+        // SAFETY: `len` was at least 2, so `cur.sub(1)` is in `slots`.
+        self.cur = unsafe { self.cur.sub(1) };
     }
 
     /// The slot after the current state, with the current state's first
@@ -439,13 +480,9 @@ impl<V: Variant> States<V> {
         // that the slot stays a state whatever of the other's fields are
         // copied into it. No slice of the states covers slot `len`.
         unsafe {
-            let base = self.slots.as_mut_ptr();
-            let next = base.add(self.len);
-            std::ptr::copy_nonoverlapping(
-                base.add(self.len - 1).cast::<u8>(),
-                next.cast::<u8>(),
-                bytes,
-            );
+            let prev = self.cur;
+            let next = prev.add(1);
+            std::ptr::copy_nonoverlapping(prev.cast::<u8>(), next.cast::<u8>(), bytes);
             &mut *next
         }
     }
@@ -456,6 +493,8 @@ impl<V: Variant> States<V> {
     fn grow(&mut self) {
         let st = self.last().clone();
         self.slots.push(st);
+        // SAFETY: `self.len` is at least 1 and at most `self.slots.len()`.
+        self.cur = unsafe { self.slots.as_mut_ptr().add(self.len - 1) };
     }
 
     /// Makes the slot that `next` returned the current state.
@@ -463,6 +502,8 @@ impl<V: Variant> States<V> {
     fn push(&mut self) {
         debug_assert!(self.len < self.slots.len());
         self.len += 1;
+        // SAFETY: `next` ensured `len < slots.len()` before increment.
+        self.cur = unsafe { self.cur.add(1) };
     }
 }
 
@@ -1008,7 +1049,7 @@ impl<V: Variant> Position<V> {
         if V::ANTICHESS {
             st.blockers_for_king = [Bitboard::EMPTY; COLOR_NB];
             st.pinners = [Bitboard::EMPTY; COLOR_NB];
-            st.check_squares = [Bitboard::EMPTY; PIECE_TYPE_NB];
+            st.check_squares = [Bitboard::EMPTY; STATE_PIECE_TYPES];
             st.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
             return;
         }
@@ -1314,6 +1355,8 @@ impl<V: Variant> Position<V> {
     /// Does or undoes castling, which in Chess960 can move the king and rook
     /// to each other's squares. Returns the rook's origin and destination and
     /// turns `to` from the rook's square into the king's destination.
+    #[cold]
+    #[inline(never)]
     fn do_castling<const DO: bool>(
         &mut self,
         us: Color,
@@ -1450,13 +1493,14 @@ impl<V: Variant> Position<V> {
     /// Tests whether some position repeated since the last capture or pawn
     /// move (or since the last null move in Crazyhouse).
     pub fn has_repeated(&self) -> bool {
-        let mut idx = self.states.len() - 1;
+        let mut plies = 0usize;
         let mut end = self.st().rep_window;
         while end >= 4 {
-            if self.states[idx].repetition != 0 {
+            // SAFETY: `rep_window` never exceeds `self.states.len() - 1`.
+            if unsafe { self.states.back(plies) }.repetition != 0 {
                 return true;
             }
-            idx -= 1;
+            plies += 1;
             end -= 1;
         }
         false
@@ -1464,29 +1508,40 @@ impl<V: Variant> Position<V> {
 
     /// Tests whether the side to move has a move that draws by repetition,
     /// matching `is_draw` over all legal moves.
+    #[inline(always)]
     pub fn upcoming_repetition(&self, ply: i32) -> bool {
+        if self.st().rep_window < 3 {
+            return false;
+        }
+        self.upcoming_repetition_slow(ply)
+    }
+
+    #[inline(never)]
+    fn upcoming_repetition_slow(&self, ply: i32) -> bool {
         let st = self.st();
         let end = st.rep_window;
 
-        if end < 3 {
-            return false;
-        }
         // In Antichess, mandatory captures prevent quiet repeating moves.
         if V::ANTICHESS && self.antichess_has_captures() {
             return false;
         }
 
-        let n = self.states.len() - 1;
         let original_key = st.key;
-        let mut other = original_key ^ self.states[n - 1].key ^ ZOBRIST.side;
+        // SAFETY: `end >= 3` and `rep_window < self.states.len()`.
+        let mut other = original_key ^ unsafe { self.states.back(1) }.key ^ ZOBRIST.side;
 
         let mut i = 3;
         while i <= end {
-            let idx = n - i as usize;
-            other ^= self.states[idx + 1].key ^ self.states[idx].key ^ ZOBRIST.side;
+            // SAFETY: `i <= end == rep_window < self.states.len()`.
+            let (stp_next, stp) = unsafe {
+                (
+                    self.states.back((i - 1) as usize),
+                    self.states.back(i as usize),
+                )
+            };
+            other ^= stp_next.key ^ stp.key ^ ZOBRIST.side;
 
             if other == 0 {
-                let stp = &self.states[idx];
                 // In Three-check, any move into an in-check position decrements
                 // checks_remaining, so an in-check position can never repeat.
                 if V::THREE_CHECK && stp.checkers_bb.any() {
@@ -1753,6 +1808,22 @@ impl<V: Variant> Position<V> {
         unsafe { self.states.next(StateInfo::<V>::CARRIED) }
     }
 
+    /// Like `next_state`, copying only the 48 key/material bytes before
+    /// `rule50`, for moves that compute `rule50`, `rep_window`,
+    /// `castling_rights`, and `ep_square` directly from `prev` to avoid
+    /// store-to-load forwarding stalls after a 64-byte copy.
+    ///
+    /// # Safety
+    ///
+    /// As for `next_state`, and the caller must write `rule50`, `rep_window`,
+    /// `castling_rights`, `ep_square`, `captured_piece`, and `repetition`.
+    #[inline(always)]
+    unsafe fn next_state_keys<'a>(&mut self) -> &'a mut StateInfo<V> {
+        // SAFETY: the bytes before `rule50`, within a state; the caller keeps
+        // the rest of the contract.
+        unsafe { self.states.next(StateInfo::<V>::CARRIED_KEYS) }
+    }
+
     /// `next_state` with the current state copied up to the blockers of the
     /// kings, for a null move, which keeps the key and the checkers too, as
     /// Stockfish's do_null_move copies its StateInfo. The null move sets the
@@ -1873,7 +1944,14 @@ impl<V: Variant> Position<V> {
 
     #[inline(always)]
     pub fn king_square(&self, c: Color) -> Square {
-        self.square(KING, c)
+        if !V::ATOMIC && !V::ANTICHESS {
+            debug_assert!(self.count(c, KING) == 1);
+            // SAFETY: Chess, Three-check, and Crazyhouse positions always keep
+            // both kings on the board.
+            unsafe { self.pieces_cpt(c, KING).lsb_unchecked() }
+        } else {
+            self.square(KING, c)
+        }
     }
 
     /// Whether `c` has a king, which in Atomic it loses when it explodes.
@@ -1934,7 +2012,8 @@ impl<V: Variant> Position<V> {
 
     #[inline(always)]
     pub fn check_squares(&self, pt: PieceType) -> Bitboard {
-        self.st().check_squares[pt.idx()]
+        // `check_squares[KING]` is always empty, so clamping avoids bounds checks.
+        self.st().check_squares[pt.idx().min(KING.idx())]
     }
 
     /// The squares the side not to move attacks with pieces of type `pt`,
@@ -1945,7 +2024,7 @@ impl<V: Variant> Position<V> {
         if threats[ALL_PIECES.idx()].get().is_empty() {
             self.compute_threats();
         }
-        threats[pt.idx()].get()
+        threats.get(pt.idx()).map_or(Bitboard::EMPTY, Cell::get)
     }
 
     /// The hash key, which changes as the 50-move counter grows so that
@@ -2168,27 +2247,50 @@ impl<V: Variant> Position<V> {
             return;
         }
 
-        let threat_targets = if pt == PAWN {
-            self.pieces_pt2(KNIGHT, ROOK)
-        } else if pt == BISHOP || pt == ROOK {
-            self.pieces_pt2(PAWN, KNIGHT) | self.pieces_pt2(BISHOP, ROOK)
-        } else {
-            occupied_no_k
-        };
-        let threatened = (if pt == BISHOP {
-            b_attacks
-        } else if pt == ROOK {
-            r_attacks
-        } else if pt == QUEEN {
-            slider_attacks
-        } else if pt == PAWN {
-            pawn_attacks(pc.color(), s)
-        } else {
-            pseudo_attacks(pt, s)
-        }) & threat_targets;
-        let mut incoming_threats = pseudo_attacks(KNIGHT, s) & self.pieces_pt(KNIGHT);
+        const {
+            assert!(
+                PAWN.idx() == 1
+                    && KNIGHT.idx() == 2
+                    && BISHOP.idx() == 3
+                    && ROOK.idx() == 4
+                    && QUEEN.idx() == 5
+            );
+        }
+        debug_assert!(pt != NO_PIECE_TYPE && pt != KING);
+        let knight_attacks = pseudo_attacks(KNIGHT, s);
+        let knights = self.pieces_pt(KNIGHT);
+        let occupied_no_kq = occupied_no_k ^ self.pieces_pt(QUEEN);
+        let pawn_att = pawn_attacks(pc.color(), s);
+        let knight_or_rook = knights | self.pieces_pt(ROOK);
 
-        if pt == KNIGHT || pt == ROOK {
+        let threat_targets = std::hint::select_unpredictable(
+            pt == PAWN,
+            knight_or_rook,
+            std::hint::select_unpredictable(
+                pt == BISHOP || pt == ROOK,
+                occupied_no_kq,
+                occupied_no_k,
+            ),
+        );
+        let attacks = std::hint::select_unpredictable(
+            pt == PAWN,
+            pawn_att,
+            std::hint::select_unpredictable(
+                pt == KNIGHT,
+                knight_attacks,
+                std::hint::select_unpredictable(
+                    pt == BISHOP,
+                    b_attacks,
+                    std::hint::select_unpredictable(pt == ROOK, r_attacks, slider_attacks),
+                ),
+            ),
+        );
+
+        let threatened = attacks & threat_targets;
+        let mut incoming_threats = knight_attacks & knights;
+
+        // Among PAWN(1)..=QUEEN(5), KNIGHT(2) and ROOK(4) are the even piece types.
+        if (pt.idx() & 1) == 0 {
             incoming_threats |= (pawn_attacks(WHITE, s) & self.pieces_cpt(BLACK, PAWN))
                 | (pawn_attacks(BLACK, s) & self.pieces_cpt(WHITE, PAWN));
         }
@@ -2514,17 +2616,22 @@ impl<V: Variant> Position<V> {
     ) {
         debug_assert!(m.is_ok());
 
-        let mut k = self.st().key ^ ZOBRIST.side;
-        let previous_blockers = self.st().blockers_for_king;
-        let prev_extra = self.st().extra;
-        // SAFETY: the state is pushed below, before `states` changes.
-        let st = unsafe { self.next_state() };
+        let prev = self.st();
+        let mut k = prev.key ^ ZOBRIST.side;
+        let prev_rule50 = prev.rule50;
+        let prev_rep_window = prev.rep_window;
+        let prev_castling = prev.castling_rights;
+        let prev_ep = prev.ep_square;
+        let prev_extra = prev.extra;
+        // SAFETY: the state is pushed below, before `states` changes, and all
+        // fields between `rule50` and `key` are written unconditionally below.
+        let st = unsafe { self.next_state_keys() };
         V::carry_extra(&mut st.extra, &prev_extra);
 
         // The ply counters; rule50 is reset below for captures and pawn moves.
         self.game_ply += 1;
-        st.rule50 += 1;
-        st.rep_window += 1;
+        st.rule50 = prev_rule50 + 1;
+        st.rep_window = prev_rep_window + 1;
 
         let Dirties {
             dirty_piece: dp,
@@ -2585,7 +2692,7 @@ impl<V: Variant> Position<V> {
                     capsq -= pawn_push(us);
 
                     debug_assert!(pc == make_piece(us, PAWN));
-                    debug_assert!(to == st.ep_square);
+                    debug_assert!(to == prev_ep);
                     debug_assert!(to.relative_rank(us) == RANK_6);
                     debug_assert!(self.piece_on(to) == NO_PIECE);
                     debug_assert!(self.piece_on(capsq) == make_piece(them, PAWN));
@@ -2629,15 +2736,18 @@ impl<V: Variant> Position<V> {
 
         k ^= ZOBRIST.psq[pc.idx()][from.idx()] ^ ZOBRIST.psq[pc.idx()][to.idx()];
 
-        if st.ep_square != Square::NONE {
-            k ^= ZOBRIST.enpassant[st.ep_square.file() as usize];
-            st.ep_square = Square::NONE;
+        if prev_ep != Square::NONE {
+            k ^= ZOBRIST.enpassant[prev_ep.file() as usize];
         }
+        st.ep_square = Square::NONE;
 
-        k ^= ZOBRIST.castling[st.castling_rights as usize & 15];
-        st.castling_rights &=
-            !(self.castling_rights_mask[from.idx()] | self.castling_rights_mask[to.idx()]);
-        k ^= ZOBRIST.castling[st.castling_rights as usize & 15];
+        let new_castling = prev_castling
+            & !(self.castling_rights_mask[from.idx()] | self.castling_rights_mask[to.idx()]);
+        if new_castling != prev_castling {
+            k ^= ZOBRIST.castling[prev_castling as usize & 15]
+                ^ ZOBRIST.castling[new_castling as usize & 15];
+        }
+        st.castling_rights = new_castling;
 
         if pc.type_of() == PAWN {
             // A double push sets the en passant square only when a legal en
@@ -2648,7 +2758,7 @@ impl<V: Variant> Position<V> {
 
                 if pawns.any() {
                     let ksq = self.king_square(them);
-                    let not_blockers = !previous_blockers[them.idx()];
+                    let not_blockers = !self.st().blockers_for_king[them.idx()];
                     let no_discovery = (from & not_blockers).any() || from.file() == ksq.file();
 
                     // A pawn that discovers check never allows en passant.
@@ -2752,10 +2862,11 @@ impl<V: Variant> Position<V> {
         st.repetition = 0;
         let end = st.rep_window;
         if end >= 4 {
-            let n = self.states.len();
             let mut i = 4;
             while i <= end {
-                let stp = &self.states[n - i as usize];
+                // SAFETY: `st.rep_window <= self.states.len()`, and `self.st()`
+                // is still the previous state (1 ply back from `st`).
+                let stp = unsafe { self.states.back((i - 1) as usize) };
                 if stp.key == st.key
                     && stp.piece_placement == st.piece_placement
                     && V::same_extra(&stp.extra, &st.extra)
@@ -2767,7 +2878,7 @@ impl<V: Variant> Position<V> {
             }
         }
 
-        // SAFETY: `next_state` was called above.
+        // SAFETY: `next_state_keys` was called above.
         unsafe { self.push_next_state() };
 
         debug_assert_eq!(self.check(), Ok(()));
@@ -2791,15 +2902,40 @@ impl<V: Variant> Position<V> {
 
         self.side_to_move = !self.side_to_move;
 
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let mt = m.type_of();
+
+        debug_assert!(self.empty(from) || mt == CASTLING);
+        debug_assert!(self.st().captured_piece.type_of() != KING);
+
+        if mt != NORMAL {
+            self.chess_undo_special(m);
+        } else {
+            self.move_piece(to, from, None);
+            let captured = self.st().captured_piece;
+            if captured.is_some() {
+                self.put_piece(captured, to, None);
+            }
+        }
+
+        // Back to the previous state.
+        self.states.pop();
+        self.game_ply -= 1;
+
+        debug_assert_eq!(self.check(), Ok(()));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn chess_undo_special(&mut self, m: Move) {
         let us = self.side_to_move;
         let from = m.from_sq();
         let mut to = m.to_sq();
+        let mt = m.type_of();
         let mut pc = self.piece_on(to);
 
-        debug_assert!(self.empty(from) || m.type_of() == CASTLING);
-        debug_assert!(self.st().captured_piece.type_of() != KING);
-
-        if m.type_of() == PROMOTION {
+        if mt == PROMOTION {
             debug_assert!(to.relative_rank(us) == RANK_8);
             debug_assert!(pc.type_of() == m.promotion_type());
             debug_assert!(pc.type_of() >= KNIGHT && pc.type_of() <= QUEEN);
@@ -2808,7 +2944,7 @@ impl<V: Variant> Position<V> {
             self.swap_piece(to, pc, None);
         }
 
-        if m.type_of() == CASTLING {
+        if mt == CASTLING {
             self.do_castling::<false>(us, from, &mut to, None, None);
         } else {
             // Put the piece back on its square.
@@ -2818,7 +2954,7 @@ impl<V: Variant> Position<V> {
             if captured.is_some() {
                 let mut capsq = to;
 
-                if m.type_of() == EN_PASSANT {
+                if mt == EN_PASSANT {
                     capsq -= pawn_push(us);
 
                     debug_assert!(pc.type_of() == PAWN);
@@ -2832,12 +2968,6 @@ impl<V: Variant> Position<V> {
                 self.put_piece(captured, capsq, None);
             }
         }
-
-        // Back to the previous state.
-        self.states.pop();
-        self.game_ply -= 1;
-
-        debug_assert_eq!(self.check(), Ok(()));
     }
 
     /// Tests whether the static exchange evaluation of a move is at least

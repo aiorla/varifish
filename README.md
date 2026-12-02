@@ -19,8 +19,8 @@ A free and strong UCI engine for chess and its variants, written in Rust.
 ## Overview
 
 varifish is a translation of [Stockfish](https://github.com/official-stockfish/Stockfish)
-into Rust. In chess it plays exactly like Stockfish, move for move, at nearly
-the same speed.
+into Rust. In chess it plays exactly like Stockfish, move for move, at 99%+
+of its speed.
 
 It also plays [Atomic](https://lichess.org/variant/atomic),
 [Three-check](https://lichess.org/variant/threeCheck),
@@ -47,16 +47,13 @@ players reach on Lichess:
 | Three-check | Fairy-Stockfish | 8 s + 0.08 s | 1,000 | +183.7 [+168.6, +199.5] |
 | Crazyhouse | Fairy-Stockfish | 8 s + 0.08 s | 1,000 | +96.6 [+82.4, +111.0] |
 | Antichess | Fairy-Stockfish | 8 s + 0.08 s | 1,000 | +53.6 [+42.6, +64.6] |
-| Chess | Stockfish | 8 s + 0.08 s | 1,000 | −5.9 [−13.0, +1.2] |
 
-Atomic's games were played by varifish 0.2.0, chess's by 0.4.0, the others
-by 0.3.0, against Atomic-Stockfish's master at 63238876, Stockfish's at
-6d8ba951 (on the same network) and Fairy-Stockfish's at 52838835. Chess
-has no such book, so its games start from fishtest's UHO_Lichess_4852_v1
-openings.
+Atomic's games were played by varifish 0.2.0, the others by 0.3.0, against
+Atomic-Stockfish's master at 63238876 and Fairy-Stockfish's at 52838835.
 
-In chess, varifish plays the same moves as Stockfish, at 96% to 99% of its
-speed.
+In chess, varifish follows Stockfish's master at
+[`96b1f64e`](https://github.com/official-stockfish/Stockfish/commit/96b1f64ec4b4bf725e6e5443fe99d14bac003f81)
+and plays the exact same moves, node for node, at 99%+ of its speed.
 
 ## Getting started
 
@@ -85,10 +82,10 @@ and save them next to the program.
 
 ### Playing chess
 
-1. Download `chess-684d0e60e71d.nnue` from the
+1. Download `chess-cffaa7088d7d.nnue` from the
    [networks release](https://github.com/aiorla/varifish/releases/tag/networks)
    and save it next to the program. It is Stockfish's network
-   `nn-684d0e60e71d.nnue`, unchanged.
+   `nn-cffaa7088d7d.nnue`, unchanged.
 2. Add varifish to any GUI that takes UCI engines, such as
    [En Croissant](https://encroissant.org),
    [Cute Chess](https://github.com/cutechess/cutechess),
@@ -164,7 +161,7 @@ With `make`, `curl` and [Rust](https://rustup.rs):
 
 ```sh
 make build chess-net
-printf 'setoption name EvalFile value nets/chess-684d0e60e71d.nnue\nbench\nquit\n' | ./varifish
+printf 'setoption name EvalFile value nets/chess-cffaa7088d7d.nnue\nbench\nquit\n' | ./varifish
 ```
 
 `make build` builds for this computer, and `make chess-net` downloads chess's

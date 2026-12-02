@@ -153,13 +153,22 @@ pub type ButterflyHistory = [[StatsEntry<7183>; UINT_16_HISTORY_SIZE]; COLOR_NB]
 /// improve move ordering near the root
 pub type LowPlyHistory = [[StatsEntry<7183>; UINT_16_HISTORY_SIZE]; LOW_PLY_HISTORY_SIZE];
 
-/// CapturePieceToHistory is addressed by a move's [piece][to][captured piece
+/// CapturePieceToHistory is addressed by a move's [piece][to][attacked to][captured piece
 /// type]
-pub type CapturePieceToHistory = [[[StatsEntry<10692>; PIECE_TYPE_NB]; SQUARE_NB]; PIECE_NB];
+pub type CapturePieceToHistory = [[[[StatsEntry<10692>; PIECE_TYPE_NB]; 2]; SQUARE_NB]; PIECE_NB];
+
+/// Number of `[piece][to]` entries in a flat piece-to history table.
+pub const PIECE_TO_NB: usize = PIECE_NB * SQUARE_NB;
+
+/// Flat index for `[piece][to]` history tables.
+#[inline(always)]
+pub const fn piece_to_index(pc: Piece, to: Square) -> usize {
+    (pc.idx() << 6) | to.idx()
+}
 
 /// PieceToHistory is like ButterflyHistory but is addressed by a move's
-/// [piece][to]
-pub type PieceToHistory = [[AtomicStatsEntry<30000>; SQUARE_NB]; PIECE_NB];
+/// `[piece][to]` via `piece_to_index`.
+pub type PieceToHistory = [AtomicStatsEntry<30000>; PIECE_TO_NB];
 
 /// The continuation histories: the combined history of a given pair of
 /// moves, usually the current one given a previous one, for each [in
@@ -178,8 +187,9 @@ pub fn continuation_index(in_check: bool, capture: bool, pc: Piece, to: Square) 
         as u16
 }
 
-/// PawnHistory is addressed by the pawn structure and a move's [piece][to]
-pub type PawnHistoryEntry = [[AtomicStatsEntry<8192>; SQUARE_NB]; PIECE_NB];
+/// PawnHistory is addressed by the pawn structure and a move's `[piece][to]`
+/// via `piece_to_index`.
+pub type PawnHistoryEntry = [AtomicStatsEntry<8192>; PIECE_TO_NB];
 
 /// Correction histories record differences between the static evaluation of
 /// positions and their search score. It is used to improve the static
@@ -401,7 +411,7 @@ mod tests {
                 .pawn_history
                 .data
                 .iter()
-                .all(|t| { t.iter().all(|row| row.iter().all(|e| e.get() == -1338)) })
+                .all(|t| t.iter().all(|e| e.get() == -1338))
         );
         // SAFETY: one thread.
         unsafe { histories.correction_history.clear_range(-5, 0, 1) };

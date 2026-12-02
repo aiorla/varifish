@@ -26,11 +26,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bitboard::pawn_single_push_bb;
+use crate::bitboard::{Bitboard, pawn_single_push_bb};
 use crate::history::{
     CORRECTION_HISTORY_LIMIT, Fill, FillShared, LOW_PLY_HISTORY_SIZE, PieceToHistory,
     SharedHistories, TTMoveHistory, WorkerHistories, continuation_correction_index,
-    continuation_index,
+    continuation_index, piece_to_index,
 };
 use crate::memory::LargePageBox;
 use crate::misc::{
@@ -299,6 +299,7 @@ pub struct Stack {
     tt_pv: bool,
     tt_hit: bool,
     follow_pv: bool,
+    capture_to_attacked: bool,
     cutoff_cnt: i32,
     reduction: i32,
     prior_nmp_fail_high: i32,
@@ -1079,7 +1080,7 @@ impl Prefetcher for SearchPrefetch<'_> {
 
     #[inline(always)]
     fn prefetch<V: Variant>(&self, st: &StateInfo<V>, pc: Piece, to: Square) {
-        prefetch(&self.histories.pawn_entry_at(st.pawn_key)[pc.idx()][to.idx()]);
+        prefetch(&self.histories.pawn_entry_at(st.pawn_key)[piece_to_index(pc, to)]);
         prefetch(self.histories.correction_entry(st.pawn_key));
         prefetch(self.histories.correction_entry(st.minor_piece_key));
         prefetch(
@@ -2015,6 +2016,8 @@ impl<V: Variant> Worker<V> {
             prefetch(&cch[index & (PIECE_NB * SQUARE_NB - 1)][pc.idx()][to.idx()]);
         }
 
+        self.stack[ss].capture_to_attacked = capture && pos.threats_by(ALL_PIECES).has(to);
+
         increment(&self.counters.nodes);
 
         let dirties = self.accumulator_stack.push(pos);
@@ -2038,6 +2041,7 @@ impl<V: Variant> Worker<V> {
     fn do_null_move(&mut self, pos: &mut Position<V>, ss: usize) {
         pos.do_null_move();
         let st = &mut self.stack[ss];
+        st.capture_to_attacked = false;
         st.current_move = Move::null();
         st.continuation_history = 0;
         st.continuation_correction_history = 0;
@@ -2489,7 +2493,7 @@ impl<V: Variant> Worker<V> {
                     && prev_move.type_of() != PROMOTION
                     && !(V::ANTICHESS && prev_move.is_king_promotion())
                 {
-                    sh.histories.pawn_entry(pos)[pos.piece_on(prev_sq).idx()][prev_sq.idx()]
+                    sh.histories.pawn_entry(pos)[piece_to_index(pos.piece_on(prev_sq), prev_sq)]
                         .update(eval_diff * 14);
                 }
             }
@@ -2540,7 +2544,7 @@ impl<V: Variant> Worker<V> {
             if !antichess_forcing
                 && cut_node
                 && self.stack[ss].static_eval + 50 * self.stack[ss].prior_nmp_fail_high
-                    >= beta - 13 * depth - 46 * improving as i32 + 390
+                    >= beta - 14 * depth - 46 * improving as i32 + 368
                 && excluded_move == Move::none()
                 && (pos.non_pawn_material(us) != 0 || (V::CRAZYHOUSE && pos.has_hand(us)))
                 && ply >= self.nmp_min_ply
@@ -2583,6 +2587,12 @@ impl<V: Variant> Worker<V> {
                         self.stack[ss].prior_nmp_fail_high += 1;
                         return null_value;
                     }
+                }
+                // If the null move search only just failed low, a real move is
+                // likely to hold beta, so search the rest of the node one ply
+                // shallower.
+                else if null_value < beta && null_value >= beta - 57 && depth >= 2 {
+                    depth -= 1;
                 }
             }
 
@@ -2814,9 +2824,10 @@ impl<V: Variant> Worker<V> {
 
                 if capture || gives_check {
                     if !V::ANTICHESS {
+                        let to_attacked = pos.threats_by(ALL_PIECES).has(mv.to_sq()) as usize;
                         let captured_piece = pos.piece_on(mv.to_sq());
                         let capt_hist = self.hist.capture_history[moved_piece.idx()]
-                            [mv.to_sq().idx()][captured_piece.type_of().idx()]
+                            [mv.to_sq().idx()][to_attacked][captured_piece.type_of().idx()]
                         .get();
 
                         // Futility pruning for captures
@@ -2846,12 +2857,10 @@ impl<V: Variant> Worker<V> {
                         }
                     }
                 } else if !antichess_obliges_capture && (!self.stack[ss].follow_pv || !pv_node) {
-                    let mut history = (961
-                        * cont_hist[0][moved_piece.idx()][mv.to_sq().idx()].get()
-                        + 923 * cont_hist[1][moved_piece.idx()][mv.to_sq().idx()].get()
-                        + 1012
-                            * sh.histories.pawn_entry(pos)[moved_piece.idx()][mv.to_sq().idx()]
-                                .get())
+                    let pt_idx = piece_to_index(moved_piece, mv.to_sq());
+                    let mut history = (961 * cont_hist[0][pt_idx].get()
+                        + 923 * cont_hist[1][pt_idx].get()
+                        + 1012 * sh.histories.pawn_entry(pos)[pt_idx].get())
                         / 1024;
 
                     // Continuation history based pruning
@@ -2997,73 +3006,77 @@ impl<V: Variant> Worker<V> {
             // Step 18. Compute and apply late moves reductions/extensions
             // (LMR)
 
-            // Decrease reduction for PvNodes (*Scaler)
-            if self.stack[ss].tt_pv {
-                r -= 3188
-                    + pv_node as i32 * 986
-                    + (is_valid(tt_data.value) && tt_data.value > alpha) as i32 * 889
-                    + (tt_data.depth >= depth) as i32 * (834 + cut_node as i32 * 933);
-            }
+            if pv_node || depth > 1 || antichess_only_capture {
+                // Decrease reduction for PvNodes (*Scaler)
+                if self.stack[ss].tt_pv {
+                    r -= 3188
+                        + pv_node as i32 * 986
+                        + (is_valid(tt_data.value) && tt_data.value > alpha) as i32 * 889
+                        + (tt_data.depth >= depth) as i32 * (834 + cut_node as i32 * 933);
+                }
 
-            // Base reduction offset to compensate for other tweaks
-            r += 696;
+                // Base reduction offset to compensate for other tweaks
+                r += 696;
 
-            r -= move_count * 70;
-            r -= correction_value.abs() / 25622;
+                r -= move_count * 70;
+                r -= correction_value.abs() / 25622;
 
-            // Increase reduction for cut nodes
-            if cut_node {
-                r += 4267 + 1031 * (tt_data.mv == Move::none()) as i32;
-            }
+                // Increase reduction for cut nodes
+                if cut_node {
+                    r += 4267 + 1031 * (tt_data.mv == Move::none()) as i32;
+                }
 
-            // Increase reduction if ttMove is a capture
-            if tt_capture {
-                r += 1057;
-            }
+                // Increase reduction if ttMove is a capture
+                if tt_capture {
+                    r += 1057;
+                }
 
-            // Increase reduction if next ply has a lot of fail high
-            if self.stack[ss + 1].cutoff_cnt > 1 {
-                r += 257
-                    + 1061 * (self.stack[ss + 1].cutoff_cnt > 2) as i32
-                    + 1154 * all_node as i32;
-            }
-            // For first picked move (ttMove) reduce reduction
-            else if mv == tt_data.mv {
-                r -= 1909;
-            }
+                // Increase reduction if next ply has a lot of fail high
+                if self.stack[ss + 1].cutoff_cnt > 1 {
+                    r += 257
+                        + 1061 * (self.stack[ss + 1].cutoff_cnt > 2) as i32
+                        + 1154 * all_node as i32;
+                }
+                // For first picked move (ttMove) reduce reduction
+                else if mv == tt_data.mv {
+                    r -= 1909;
+                }
 
-            if capture {
-                let captured = pos.captured_piece();
-                self.stack[ss].stat_score = (973 * captured.value()
-                    + 124
-                        * self.hist.capture_history[moved_piece.idx()][mv.to_sq().idx()]
-                            [captured.type_of().idx()]
-                        .get())
-                    / 128;
-            } else {
-                self.stack[ss].stat_score = (2236
-                    * self.hist.main_history[us.idx()][mv.raw() as usize].get()
-                    + 1160 * cont_hist[0][moved_piece.idx()][mv.to_sq().idx()].get()
-                    + 1082 * cont_hist[1][moved_piece.idx()][mv.to_sq().idx()].get())
-                    / 1024;
-            }
+                if capture {
+                    let captured = pos.captured_piece();
+                    self.stack[ss].stat_score = (973 * captured.value()
+                        + 124
+                            * self.hist.capture_history[moved_piece.idx()][mv.to_sq().idx()]
+                                [self.stack[ss].capture_to_attacked as usize]
+                                [captured.type_of().idx()]
+                            .get())
+                        / 128;
+                } else {
+                    let pt_idx = piece_to_index(moved_piece, mv.to_sq());
+                    self.stack[ss].stat_score = (2236
+                        * self.hist.main_history[us.idx()][mv.raw() as usize].get()
+                        + 1160 * cont_hist[0][pt_idx].get()
+                        + 1082 * cont_hist[1][pt_idx].get())
+                        / 1024;
+                }
 
-            // Decrease/increase reduction for moves with a good/bad history
-            r -= self.stack[ss].stat_score * 429 / 4096;
+                // Decrease/increase reduction for moves with a good/bad history
+                r -= self.stack[ss].stat_score * 429 / 4096;
 
-            if !capture && !is_decisive(alpha) {
-                r += 3 * atomic::futility_unscaled::<V>(alpha - eval).clamp(-64, 96);
-            }
+                if !capture && !is_decisive(alpha) {
+                    r += 3 * atomic::futility_unscaled::<V>(alpha - eval).clamp(-64, 96);
+                }
 
-            // Scale up reductions for expected ALL nodes
-            if all_node {
-                r += r * 268 / (256 * depth + 286);
-            }
+                // Scale up reductions for expected ALL nodes
+                if all_node {
+                    r += r * 268 / (256 * depth + 286);
+                }
 
-            // When seeking a mate, reduce non-checking moves more and
-            // checking moves less
-            if self.seek_mate && r > 0 {
-                r += (if gives_check { -r } else { r }) / 4;
+                // When seeking a mate, reduce non-checking moves more and
+                // checking moves less
+                if self.seek_mate && r > 0 {
+                    r += (if gives_check { -r } else { r }) / 4;
+                }
             }
 
             // Apply the computed LMR
@@ -3334,7 +3347,8 @@ impl<V: Variant> Worker<V> {
                 prev_sq,
                 &quiets_searched,
                 &captures_searched,
-                depth,
+                depth
+                    + (!self.stack[ss].in_check && self.stack[ss].static_eval <= best_value) as i32,
                 tt_data.mv,
             );
             if !pv_node {
@@ -3376,7 +3390,7 @@ impl<V: Variant> Worker<V> {
                 && prev_move.type_of() != PROMOTION
                 && !(V::ANTICHESS && prev_move.is_king_promotion())
             {
-                sh.histories.pawn_entry(pos)[pos.piece_on(prev_sq).idx()][prev_sq.idx()]
+                sh.histories.pawn_entry(pos)[piece_to_index(pos.piece_on(prev_sq), prev_sq)]
                     .update(scaled_bonus * 329 / 8192);
             }
         }
@@ -3387,8 +3401,9 @@ impl<V: Variant> Worker<V> {
             let captured_piece = pos.captured_piece();
             debug_assert!(captured_piece != NO_PIECE);
             let pc = self.prior_piece(pos, ss);
-            self.hist.capture_history[pc.idx()][prev_sq.idx()][captured_piece.type_of().idx()]
-                .update(847);
+            self.hist.capture_history[pc.idx()][prev_sq.idx()]
+                [self.stack[ss - 1].capture_to_attacked as usize][captured_piece.type_of().idx()]
+            .update(847);
         }
 
         if pv_node {
@@ -4004,6 +4019,12 @@ impl<V: Variant> Worker<V> {
         tt_move: Move,
     ) {
         let moved_piece = pos.moved_piece(best_move);
+        let best_is_capture = pos.capture_stage(best_move);
+        let threats = if best_is_capture || !captures_searched.is_empty() {
+            pos.threats_by(ALL_PIECES)
+        } else {
+            Bitboard::EMPTY
+        };
 
         let mut bonus = (133 * depth - 85).min(1379)
             + 378 * (best_move == tt_move) as i32
@@ -4015,7 +4036,7 @@ impl<V: Variant> Worker<V> {
         let searched = (quiets_searched.len() + captures_searched.len()) as i64;
         bonus += (i64::from(bonus) * searched).div_euclid(256) as i32;
 
-        if !pos.capture_stage(best_move) {
+        if !best_is_capture {
             self.update_quiet_histories(sh, pos, ss, best_move, bonus * 903 / 1024);
 
             // Decrease stats for all non-best quiet moves
@@ -4028,14 +4049,13 @@ impl<V: Variant> Worker<V> {
             // Increase stats for the best move in case it was a capture move
             let captured_piece = pos.piece_on(best_move.to_sq()).type_of();
             self.hist.capture_history[moved_piece.idx()][best_move.to_sq().idx()]
-                [captured_piece.idx()]
+                [threats.has(best_move.to_sq()) as usize][captured_piece.idx()]
             .update(bonus * 1423 / 1024);
         }
 
         // Extra penalty for a quiet early move that was not a TT move in
         // previous ply when it gets refuted.
-        if prev_sq != Square::NONE
-            && self.stack[ss - 1].move_count == 1 + self.stack[ss - 1].tt_hit as i32
+        if self.stack[ss - 1].move_count == 1 + self.stack[ss - 1].tt_hit as i32
             && pos.captured_piece().is_none()
         {
             self.update_continuation_histories(
@@ -4051,8 +4071,9 @@ impl<V: Variant> Worker<V> {
         for &mv in captures_searched {
             let moved_piece = pos.moved_piece(mv);
             let captured_piece = pos.piece_on(mv.to_sq()).type_of();
-            self.hist.capture_history[moved_piece.idx()][mv.to_sq().idx()][captured_piece.idx()]
-                .update(-malus * 1380 / 1024);
+            self.hist.capture_history[moved_piece.idx()][mv.to_sq().idx()]
+                [threats.has(mv.to_sq()) as usize][captured_piece.idx()]
+            .update(-malus * 1380 / 1024);
         }
     }
 
@@ -4072,6 +4093,7 @@ impl<V: Variant> Worker<V> {
         // Multipliers for positive history consistency
         const CMHC_MULTIPLIERS: [i32; 6] = [95, 98, 113, 108, 123, 119];
         let mut positive_count = 0;
+        let idx = piece_to_index(pc, to);
 
         for (i, weight) in CONTHIST_BONUSES {
             // Only update the first 2 continuation histories if we are in
@@ -4083,7 +4105,7 @@ impl<V: Variant> Worker<V> {
             if self.stack[ss - i].current_move.is_ok() {
                 let history_entry = &sh
                     .histories
-                    .continuation(self.stack[ss - i].continuation_history)[pc.idx()][to.idx()];
+                    .continuation(self.stack[ss - i].continuation_history)[idx];
                 if history_entry.get() > 0 {
                     positive_count += 1;
                 }
@@ -4119,15 +4141,11 @@ impl<V: Variant> Worker<V> {
             self.hist.low_ply_history[ply as usize][mv.raw() as usize].update(bonus * 734 / 1024);
         }
 
-        self.update_continuation_histories(
-            sh,
-            ss,
-            pos.moved_piece(mv),
-            mv.to_sq(),
-            bonus * 795 / 1024,
-        );
+        let moved = pos.moved_piece(mv);
+        let to = mv.to_sq();
+        self.update_continuation_histories(sh, ss, moved, to, bonus * 795 / 1024);
 
-        sh.histories.pawn_entry(pos)[pos.moved_piece(mv).idx()][mv.to_sq().idx()]
+        sh.histories.pawn_entry(pos)[piece_to_index(moved, to)]
             .update(bonus * if bonus > -5 { 1056 } else { 423 } / 1024);
     }
 }

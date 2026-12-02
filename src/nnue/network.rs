@@ -332,7 +332,11 @@ impl<const VARIANT_HASH: u32> Network<VARIANT_HASH> {
             &mut transformed_features,
             &mut nnz_info,
         );
-        let positional = self.network[bucket].propagate(transformed_features, &nnz_info);
+        debug_assert!(bucket < self.network.len());
+        // SAFETY: `layer_stack_index` entries are validated below
+        // `stored_layer_stacks <= self.network.len()` on load.
+        let positional = unsafe { self.network.get_unchecked(bucket) }
+            .propagate(transformed_features, &nnz_info);
         positional / OUTPUT_SCALE
     }
 
@@ -387,9 +391,9 @@ impl<const VARIANT_HASH: u32> Network<VARIANT_HASH> {
     #[inline(always)]
     fn layer_stack<V: crate::variant::Variant>(&self, pos: &Position<V>) -> usize {
         let stm = pos.side_to_move();
-        let band = (pos.count_both(ALL_PIECES) - 1) / 4;
-        let queens = 2 * i32::from(pos.pieces_cpt(stm, QUEEN).any())
-            + i32::from(pos.pieces_cpt(!stm, QUEEN).any());
+        let band = ((pos.count_both(ALL_PIECES).clamp(1, 32) - 1) >> 2) as usize;
+        let queens = 2 * usize::from(pos.pieces_cpt(stm, QUEEN).any())
+            + usize::from(pos.pieces_cpt(!stm, QUEEN).any());
 
         // Pawn layout: 0 if pawns stand on both board halves, 1 if on one
         // half only, 2 if there are no pawns
@@ -406,10 +410,12 @@ impl<const VARIANT_HASH: u32> Network<VARIANT_HASH> {
 
         // Officers are the pieces other than pawns and kings
         let officers = |c: Color| (pos.pieces_c(c) & !pos.pieces_pt2(PAWN, KING)).popcount();
-        let many = i32::from(officers(WHITE).max(officers(BLACK)) >= 2);
+        let many = usize::from(officers(WHITE).max(officers(BLACK)) >= 2);
 
         let raw = ((band * 4 + queens) * 3 + layout) * 2 + many;
-        usize::from(self.layer_stack_index[raw as usize])
+        debug_assert!(raw < self.layer_stack_index.len());
+        // SAFETY: `band < 8`, `queens < 4`, `layout < 3`, `many < 2`, so `raw < 192 == RAW_LAYER_STACKS`.
+        usize::from(unsafe { *self.layer_stack_index.get_unchecked(raw) })
     }
 }
 

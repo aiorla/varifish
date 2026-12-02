@@ -9,7 +9,9 @@
 use std::mem::MaybeUninit;
 
 use crate::bitboard::Bitboard;
-use crate::history::{LOW_PLY_HISTORY_SIZE, PieceToHistory, SharedHistories, WorkerHistories};
+use crate::history::{
+    LOW_PLY_HISTORY_SIZE, PieceToHistory, SharedHistories, WorkerHistories, piece_to_index,
+};
 use crate::movegen::{CAPTURES, EVASIONS, GenType, MOVE_LIST_SIZE, MoveList, QUIETS};
 use crate::position::Position;
 use crate::types::*;
@@ -18,20 +20,35 @@ use crate::variant::Variant;
 // The stages of the move picker. Each kind of move picker (main search,
 // quiescence search, evasions, ProbCut) has its first stage after the TT
 // move and the generation of its first moves.
-type Stage = u8;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Stage {
+    Tt = 0,
+    InitFirst = 1,
+    GoodCapture = 2,
+    GoodQuiet = 3,
+    BadMoves = 4,
+    Qsearch = 5,
+    Evasion = 6,
+    Probcut = 7,
+}
 
-const TT: Stage = 0;
-const INIT_FIRST_STAGE: Stage = 1;
+// Multipliers for exact signed `8 * x / (1 + ply)` for `x: i16` and `ply in 0..LOW_PLY_HISTORY_SIZE`,
+// avoiding hardware `idiv` in the quiet move scoring loop.
+const LPH_MUL: [i64; LOW_PLY_HISTORY_SIZE] = [
+    (1i64 << 32) + 1,
+    (1i64 << 32) / 2 + 1,
+    (1i64 << 32) / 3 + 1,
+    (1i64 << 32) / 4 + 1,
+    (1i64 << 32) / 5 + 1,
+];
 
-const GOOD_CAPTURE: Stage = 2;
-const GOOD_QUIET: Stage = 3;
-const BAD_MOVES: Stage = 4;
-
-const QSEARCH: Stage = 5;
-
-const EVASION: Stage = 6;
-
-const PROBCUT: Stage = 7;
+#[inline(always)]
+fn scale_low_ply_history(entry: i32, mul: i64) -> i32 {
+    let n = 8 * entry;
+    let q = ((i64::from(n) * mul) >> 32) as i32;
+    q - (n >> 31)
+}
 
 /// A move and its score for ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,17 +72,15 @@ impl MoveSorter {
     const MAX_ELEMENTS: usize = 16;
 
     #[inline(always)]
-    fn new(first: ExtMove) -> MoveSorter {
+    fn new() -> MoveSorter {
         use std::arch::x86_64::*;
         // SAFETY: the build targets AVX-512.
         unsafe {
-            let sorted_moves = _mm512_set1_epi32(first.mv.raw() as i32);
-            // The lanes not yet written sort below any move.
-            let sorted_values =
-                _mm512_mask_set1_epi32(_mm512_set1_epi32(first.value), !1, i32::MIN);
             MoveSorter {
-                sorted_values,
-                sorted_moves,
+                // Set the uninitialized move values to INT_MIN, so that they
+                // sort less than any other move.
+                sorted_values: _mm512_set1_epi32(i32::MIN),
+                sorted_moves: _mm512_setzero_si512(),
             }
         }
     }
@@ -73,40 +88,69 @@ impl MoveSorter {
     #[inline(always)]
     fn insert(&mut self, m: ExtMove) {
         use std::arch::x86_64::*;
-        debug_assert!(m.value != i32::MIN);
+        debug_assert!(m.value > i32::MIN);
         // SAFETY: the build targets AVX-512.
         unsafe {
             let mv = _mm512_set1_epi32(m.mv.raw() as i32);
             let value = _mm512_set1_epi32(m.value);
-            // Every lane but the insertion point, the first of a lesser value
-            let expand = _mm512_cmplt_epi32_mask(self.sorted_values, value).wrapping_sub(1);
-            self.sorted_values = _mm512_mask_expand_epi32(value, expand, self.sorted_values);
+            let below = _mm512_cmplt_epi32_mask(self.sorted_values, value);
+
+            // min picks the new score at the insertion point and the previous
+            // lane's score after it.
+            let predecessors = _mm512_alignr_epi32::<15>(self.sorted_values, value);
+            self.sorted_values =
+                _mm512_mask_min_epi32(self.sorted_values, below, value, predecessors);
+
+            #[cfg(target_feature = "avx512dq")]
+            let expand: u16 = {
+                let mut mask = below;
+                let ones = !0u16;
+                // Keep the mask in a k-register (`kaddw`) instead of moving
+                // to a GPR and back (`kmovd`/`dec`/`kmovd`).
+                std::arch::asm!(
+                    "kaddw {m}, {m}, {ones}",
+                    m = inout(kreg) mask,
+                    ones = in(kreg) ones,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                mask
+            };
+            #[cfg(not(target_feature = "avx512dq"))]
+            let expand = below.wrapping_sub(1);
             self.sorted_moves = _mm512_mask_expand_epi32(mv, expand, self.sorted_moves);
         }
     }
 
     /// Sorts the moves of at least `limit`, from the first, until sixteen
-    /// are sorted, as the insertion sort does. Returns the index of the last
-    /// sorted and of the first move not yet seen. There must be a move.
+    /// are sorted, as the insertion sort does. Returns the count of sorted
+    /// moves and the index of the first move not yet seen.
     #[inline(always)]
     fn sort_head(moves: &mut [ExtMove], limit: i32) -> (usize, usize) {
-        let mut sorter = MoveSorter::new(moves[0]);
-        let mut sorted_end = 0;
-        let mut p = 1;
-        while p < moves.len() {
-            if moves[p].value >= limit {
-                if sorted_end + 1 >= Self::MAX_ELEMENTS {
-                    // The sorter is full
-                    break;
+        // SAFETY: `sorted_end <= p < moves.len()`.
+        unsafe {
+            let base = moves.as_mut_ptr();
+            let len = moves.len();
+            let mut sorter = MoveSorter::new();
+            let mut sorted_end = 0;
+            let mut p = 0;
+            while p < len {
+                let mp = base.add(p);
+                if (*mp).value >= limit {
+                    if sorted_end >= Self::MAX_ELEMENTS {
+                        // The sorter is full
+                        break;
+                    }
+                    sorter.insert(mp.read());
+                    if p != sorted_end {
+                        std::ptr::copy_nonoverlapping(base.add(sorted_end), mp, 1);
+                    }
+                    sorted_end += 1;
                 }
-                sorter.insert(moves[p]);
-                sorted_end += 1;
-                moves[p] = moves[sorted_end];
+                p += 1;
             }
-            p += 1;
+            sorter.write_sorted(std::slice::from_raw_parts_mut(base, sorted_end));
+            (sorted_end, p)
         }
-        sorter.write_sorted(&mut moves[..sorted_end + 1]);
-        (sorted_end, p)
     }
 
     /// Writes the moves inserted, the first, sorted, over `moves`.
@@ -115,7 +159,7 @@ impl MoveSorter {
         use std::arch::x86_64::*;
         const { assert!(size_of::<ExtMove>() == 8) };
         let count = moves.len();
-        assert!(count <= Self::MAX_ELEMENTS);
+        debug_assert!(count <= Self::MAX_ELEMENTS);
         let out = moves.as_mut_ptr().cast::<i64>();
         // The moves and values are kept apart, so each ExtMove is made of a
         // lane of each.
@@ -152,28 +196,44 @@ impl MoveSorter {
 /// Sort moves in descending order up to and including a given limit. The
 /// order of moves smaller than the limit is left unspecified.
 fn partial_insertion_sort(moves: &mut [ExtMove], limit: i32) {
-    if moves.len() <= 1 {
+    const { assert!(size_of::<ExtMove>() == 8) };
+    let len = moves.len();
+    if len <= 1 {
         return;
     }
 
     // With AVX-512, the first sixteen moves of the limit are sorted in
     // vectors, and the insertion sort sorts the rest.
     #[cfg(use_avx512)]
-    let (mut sorted_end, start) = MoveSorter::sort_head(moves, limit);
+    let (sorted_end_idx, start_idx) = MoveSorter::sort_head(moves, limit);
     #[cfg(not(use_avx512))]
-    let (mut sorted_end, start) = (0, 1);
+    let (sorted_end_idx, start_idx) = (0, 0);
 
-    for p in start..moves.len() {
-        if moves[p].value >= limit {
-            let tmp = moves[p];
-            sorted_end += 1;
-            moves[p] = moves[sorted_end];
-            let mut q = sorted_end;
-            while q != 0 && moves[q - 1].value < tmp.value {
-                moves[q] = moves[q - 1];
-                q -= 1;
+    // SAFETY: `sorted_end_idx <= start_idx <= len`, and every pointer access
+    // stays within `begin..end`. Copying through `[MaybeUninit<u8>; 8]` /
+    // `copy_nonoverlapping` copies all 8 bytes (including padding) in a single
+    // 64-bit move without needing initialized padding on construction.
+    unsafe {
+        let begin = moves.as_mut_ptr();
+        let end = begin.add(len);
+        let mut sorted_end = begin.add(sorted_end_idx);
+        let mut p = begin.add(start_idx);
+        while p < end {
+            let tmp_val = (*p).value;
+            if tmp_val >= limit {
+                let tmp = p.cast::<[MaybeUninit<u8>; 8]>().read();
+                if p != sorted_end {
+                    std::ptr::copy_nonoverlapping(sorted_end, p, 1);
+                }
+                let mut q = sorted_end;
+                sorted_end = sorted_end.add(1);
+                while q != begin && (*q.sub(1)).value < tmp_val {
+                    std::ptr::copy_nonoverlapping(q.sub(1), q, 1);
+                    q = q.sub(1);
+                }
+                q.cast::<[MaybeUninit<u8>; 8]>().write(tmp);
             }
-            moves[q] = tmp;
+            p = p.add(1);
         }
     }
 }
@@ -186,19 +246,22 @@ fn partial_insertion_sort(moves: &mut [ExtMove], limit: i32) {
 ///
 /// The position and the histories are passed to each call of next_move(),
 /// which reads the histories as the search has updated them so far.
+#[repr(C)]
 pub struct MovePicker<'a> {
-    continuation_history: [&'a PieceToHistory; 6],
-    tt_move: Move,
+    // Hot control fields first so accesses use 1-byte displacements instead of
+    // crossing the 4 KB move buffer.
     cur: usize,
     end_cur: usize,
     end_bad_captures: usize,
     end_bad_moves: usize,
-    stage: Stage,
-    first_stage: Stage,
     threshold: i32,
     depth: Depth,
     ply: i32,
+    tt_move: Move,
+    stage: Stage,
+    first_stage: Stage,
     skip_quiets: bool,
+    continuation_history: [&'a PieceToHistory; 6],
     // Written below end_cur, and below end_bad_moves
     moves: [MaybeUninit<ExtMove>; MOVE_LIST_SIZE],
 }
@@ -214,16 +277,16 @@ impl<'a> MovePicker<'a> {
         pl: i32,
     ) -> MovePicker<'a> {
         let first_stage = if pos.checkers().any() {
-            EVASION
+            Stage::Evasion
         } else if d > 0 {
-            GOOD_CAPTURE
+            Stage::GoodCapture
         } else {
-            QSEARCH
+            Stage::Qsearch
         };
         let stage = if ttm != Move::none() && pos.legal(ttm) {
-            TT
+            Stage::Tt
         } else {
-            INIT_FIRST_STAGE
+            Stage::InitFirst
         };
 
         MovePicker::with(stage, first_stage, ttm, d, 0, ch, pl)
@@ -241,13 +304,13 @@ impl<'a> MovePicker<'a> {
         debug_assert!(pos.checkers().is_empty());
 
         let stage = if ttm != Move::none() && pos.capture_stage(ttm) && pos.legal(ttm) {
-            TT
+            Stage::Tt
         } else {
-            INIT_FIRST_STAGE
+            Stage::InitFirst
         };
         let ch = [shared.continuation(0); 6];
 
-        MovePicker::with(stage, PROBCUT, ttm, 0, th, ch, 0)
+        MovePicker::with(stage, Stage::Probcut, ttm, 0, th, ch, 0)
     }
 
     #[inline(always)]
@@ -261,18 +324,18 @@ impl<'a> MovePicker<'a> {
         ply: i32,
     ) -> MovePicker<'a> {
         MovePicker {
-            continuation_history,
-            tt_move,
             cur: 0,
             end_cur: 0,
             end_bad_captures: 0,
             end_bad_moves: 0,
-            stage,
-            first_stage,
             threshold,
             depth,
             ply,
+            tt_move,
+            stage,
+            first_stage,
             skip_quiets: false,
+            continuation_history,
             moves: [const { MaybeUninit::uninit() }; MOVE_LIST_SIZE],
         }
     }
@@ -293,7 +356,7 @@ impl<'a> MovePicker<'a> {
     /// The moves from `begin` to `end`, which were all written.
     #[inline(always)]
     fn slice_mut(&mut self, begin: usize, end: usize) -> &mut [ExtMove] {
-        assert!(begin <= end && end <= MOVE_LIST_SIZE);
+        debug_assert!(begin <= end && end <= MOVE_LIST_SIZE);
         // SAFETY: the range is in the array and its moves were written, and
         // MaybeUninit<ExtMove> has ExtMove's layout.
         unsafe {
@@ -336,11 +399,18 @@ impl<'a> MovePicker<'a> {
             threat_by_lesser[KING.idx()] = Bitboard::EMPTY;
         }
 
+        let threats = if T == CAPTURES && !ml.is_empty() {
+            pos.threats_by(ALL_PIECES)
+        } else {
+            Bitboard::EMPTY
+        };
+
         let pawn_entry = shared.pawn_entry(pos);
         let main_history = &h.main_history[us.idx()];
         let ch = self.continuation_history;
         let low_ply_history = if T == QUIETS && self.ply < LOW_PLY_HISTORY_SIZE as i32 {
-            Some(&h.low_ply_history[self.ply as usize])
+            let ply = self.ply as usize;
+            Some((&h.low_ply_history[ply], LPH_MUL[ply]))
         } else {
             None
         };
@@ -364,24 +434,32 @@ impl<'a> MovePicker<'a> {
             let captured_piece = pos.piece_on(to);
 
             let value = if T == CAPTURES {
+                let to_attacked = threats.has(to) as usize;
                 if V::ANTICHESS {
-                    h.capture_history[pc.idx()][to.idx()][captured_piece.type_of().idx()].get()
+                    h.capture_history[pc.idx()][to.idx()][to_attacked]
+                        [captured_piece.type_of().idx()]
+                    .get()
                 } else if V::ATOMIC {
-                    h.capture_history[pc.idx()][to.idx()][captured_piece.type_of().idx()].get()
+                    h.capture_history[pc.idx()][to.idx()][to_attacked]
+                        [captured_piece.type_of().idx()]
+                    .get()
                         + 7 * blast_value(m)
                 } else {
-                    h.capture_history[pc.idx()][to.idx()][captured_piece.type_of().idx()].get()
+                    h.capture_history[pc.idx()][to.idx()][to_attacked]
+                        [captured_piece.type_of().idx()]
+                    .get()
                         + 7 * captured_piece.value()
                 }
             } else if T == QUIETS {
                 // histories
+                let idx = piece_to_index(pc, to);
                 let mut value = 2 * main_history[m.raw() as usize].get();
-                value += 2 * pawn_entry[pc.idx()][to.idx()].get();
-                value += ch[0][pc.idx()][to.idx()].get();
-                value += ch[1][pc.idx()][to.idx()].get();
-                value += ch[2][pc.idx()][to.idx()].get();
-                value += ch[3][pc.idx()][to.idx()].get();
-                value += ch[5][pc.idx()][to.idx()].get();
+                value += 2 * pawn_entry[idx].get();
+                value += ch[0][idx].get();
+                value += ch[1][idx].get();
+                value += ch[2][idx].get();
+                value += ch[3][idx].get();
+                value += ch[5][idx].get();
 
                 if !V::ANTICHESS {
                     // penalty for moving to a square threatened by a lesser
@@ -392,8 +470,8 @@ impl<'a> MovePicker<'a> {
                     value += PIECE_VALUE[pt.idx()] * v;
                 }
 
-                if let Some(lph) = low_ply_history {
-                    value += 8 * lph[m.raw() as usize].get() / (1 + self.ply);
+                if let Some((lph, lph_mul)) = low_ply_history {
+                    value += scale_low_ply_history(lph[m.raw() as usize].get(), lph_mul);
                 }
 
                 // bonus for checks
@@ -411,7 +489,7 @@ impl<'a> MovePicker<'a> {
                         captured_piece.value() + (1 << 28)
                     }
                 } else {
-                    main_history[m.raw() as usize].get() + ch[0][pc.idx()][to.idx()].get()
+                    main_history[m.raw() as usize].get() + ch[0][piece_to_index(pc, to)].get()
                 }
             };
 
@@ -513,13 +591,13 @@ impl<'a> MovePicker<'a> {
                     'good_quiet: {
                         'good_capture: {
                             match self.stage {
-                                TT => {
-                                    self.stage = INIT_FIRST_STAGE;
+                                Stage::Tt => {
+                                    self.stage = Stage::InitFirst;
                                     return self.tt_move;
                                 }
 
-                                INIT_FIRST_STAGE => {
-                                    if self.first_stage == EVASION {
+                                Stage::InitFirst => {
+                                    if self.first_stage == Stage::Evasion {
                                         self.init_evasions(pos, h, shared);
                                     } else {
                                         self.init_captures(pos, h, shared);
@@ -528,16 +606,16 @@ impl<'a> MovePicker<'a> {
                                     continue 'dispatch;
                                 }
 
-                                GOOD_CAPTURE => break 'good_capture,
-                                GOOD_QUIET => break 'good_quiet,
-                                BAD_MOVES | QSEARCH | EVASION => break 'bad_moves,
+                                Stage::GoodCapture => break 'good_capture,
+                                Stage::GoodQuiet => break 'good_quiet,
+                                Stage::BadMoves | Stage::Qsearch | Stage::Evasion => {
+                                    break 'bad_moves;
+                                }
 
-                                PROBCUT => {
+                                Stage::Probcut => {
                                     let threshold = self.threshold;
                                     return self.select(|m| pos.see_ge(m.mv, threshold));
                                 }
-
-                                _ => unreachable!("no move picker stage {}", self.stage),
                             }
                         }
 
@@ -562,7 +640,7 @@ impl<'a> MovePicker<'a> {
 
                         self.init_quiets(pos, h, shared);
 
-                        self.stage = GOOD_QUIET;
+                        self.stage = Stage::GoodQuiet;
                     }
 
                     // GOOD_QUIET: the bad quiets join the bad captures
@@ -583,7 +661,7 @@ impl<'a> MovePicker<'a> {
                 self.cur = 0;
                 self.end_cur = self.end_bad_moves;
 
-                self.stage = BAD_MOVES;
+                self.stage = Stage::BadMoves;
             }
 
             // BAD_MOVES, QSEARCH and EVASION
@@ -593,7 +671,7 @@ impl<'a> MovePicker<'a> {
 
     pub fn skip_quiet_moves(&mut self) {
         self.skip_quiets = true;
-        if self.stage == BAD_MOVES || self.stage == GOOD_QUIET {
+        if self.stage == Stage::BadMoves || self.stage == Stage::GoodQuiet {
             // Discards any quiet moves in the current stage, and the bad
             // quiets
             self.end_cur = self.end_bad_captures;
@@ -641,8 +719,8 @@ mod tests {
         let mut moves = ext(&[3, 5, -9, 5, 7, -20, 3]);
         partial_insertion_sort(&mut moves, -10);
         let order: Vec<(u16, i32)> = moves.iter().map(|m| (m.mv.0, m.value)).collect();
-        // The first move always counts as sorted; the move under the limit
-        // stays after the sorted ones.
+        // Moves of at least the limit sort stably at the front; the move under
+        // the limit stays after them.
         assert_eq!(
             order,
             [(5, 7), (2, 5), (4, 5), (1, 3), (7, 3), (3, -9), (6, -20)]
@@ -651,18 +729,23 @@ mod tests {
         let mut moves = ext(&[-50, 4, -60, 8]);
         partial_insertion_sort(&mut moves, 0);
         let order: Vec<u16> = moves.iter().map(|m| m.mv.0).collect();
-        assert_eq!(order, [4, 2, 1, 3]);
+        assert_eq!(order, [4, 2, 3, 1]);
+
+        let mut moves = ext(&[-50, -10, -60]);
+        partial_insertion_sort(&mut moves, 0);
+        let order: Vec<u16> = moves.iter().map(|m| m.mv.0).collect();
+        assert_eq!(order, [1, 2, 3]);
     }
 
     /// Stockfish's insertion sort, which the vectors of AVX-512 must match.
     fn insertion_sort(moves: &mut [ExtMove], limit: i32) {
         let mut sorted_end = 0;
-        for p in 1..moves.len() {
+        for p in 0..moves.len() {
             if moves[p].value >= limit {
                 let tmp = moves[p];
-                sorted_end += 1;
                 moves[p] = moves[sorted_end];
                 let mut q = sorted_end;
+                sorted_end += 1;
                 while q != 0 && moves[q - 1].value < tmp.value {
                     moves[q] = moves[q - 1];
                     q -= 1;
@@ -691,6 +774,21 @@ mod tests {
             partial_insertion_sort(&mut moves, limit);
             insertion_sort(&mut expected, limit);
             assert_eq!(moves, expected, "values {values:?}, limit {limit}");
+        }
+    }
+
+    #[test]
+    fn low_ply_history_scaling_matches_division() {
+        for (ply, &mul) in LPH_MUL.iter().enumerate() {
+            let denom = 1 + ply as i32;
+            for entry in i16::MIN..=i16::MAX {
+                let entry = i32::from(entry);
+                assert_eq!(
+                    scale_low_ply_history(entry, mul),
+                    8 * entry / denom,
+                    "entry={entry}, ply={ply}"
+                );
+            }
         }
     }
 }

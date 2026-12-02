@@ -5,10 +5,9 @@
 //!   attacking every enemy piece, told by its role (all 6 × 6 pairs, covering
 //!   every forced capture), plus friendly attacks distinguished by pawn vs.
 //!   non-pawn target (covering forced recapture links), vertically oriented
-//!   per perspective. Until 0.4.0 an enemy piece was told by its role only
-//!   where that was the attacker's own, and as a friendly one otherwise
-//!   (network D, `antichess-64def68f336c.nnue`, was trained so): those
-//!   networks carry another hash and are not read.
+//!   per perspective. Earlier versions (0.3.0 and 0.4.0) told an enemy piece
+//!   by its role only where that was the attacker's own, and as a friendly one
+//!   otherwise; those networks carry another hash and are not read.
 //! - **PP_3Wide** (4,560 features): pawn pairs on the same or adjacent files,
 //!   vertically oriented per perspective (indices `60_032..64_592`, fitting in
 //!   `u16` alongside threats to reuse Stockfish's SIMD paired-widening-add
@@ -294,19 +293,6 @@ pub fn pawn_pair_index(perspective: Color, c1: Color, sq1: Square, c2: Color, sq
     let idx = (hi * (hi - 1) / 2) + lo + THREAT_DIMENSIONS as u32;
     debug_assert!((idx as usize) < THREAT_AND_PAIR_DIMENSIONS);
     idx as u16
-}
-
-/// Appends all active `AntichessPsq` indices (within the current block,
-/// `0..768`) for `perspective`.
-pub fn append_active_psq(
-    perspective: Color,
-    board: &[Piece; SQUARE_NB],
-    occupied: Bitboard,
-    active: &mut PsqIndexList,
-) {
-    for sq in occupied {
-        active.push(psq_index(perspective, sq, board[sq.idx()]));
-    }
 }
 
 /// Appends all active `AntichessThreats` indices (`0..THREAT_DIMENSIONS`) for
@@ -917,6 +903,30 @@ impl AntichessNetwork {
         net
     }
 
+    fn transform(
+        &self,
+        pos: &Position<Antichess>,
+        accumulators: &mut AntichessAccumulators,
+        caches: &mut AntichessCaches,
+        transformed: &mut MaybeUninit<Aligned<[u8; L1]>>,
+    ) -> NnzInfo {
+        let stm = pos.side_to_move();
+        accumulators.evaluate_perspective(&self.feature_transformer, pos, caches, WHITE);
+        accumulators.evaluate_perspective(&self.feature_transformer, pos, caches, BLACK);
+
+        let accumulation = &accumulators.latest().accumulation;
+        let mut nnz_info = NnzInfo::default();
+        for (p, perspective) in [stm, !stm].into_iter().enumerate() {
+            ChessFeatureTransformer::transform_perspective(
+                &accumulation[perspective.idx()],
+                transformed,
+                p,
+                &mut nnz_info,
+            );
+        }
+        nnz_info
+    }
+
     /// Evaluates `pos` from the side to move's point of view in internal units.
     pub fn evaluate(
         &self,
@@ -924,23 +934,9 @@ impl AntichessNetwork {
         accumulators: &mut AntichessAccumulators,
         caches: &mut AntichessCaches,
     ) -> Value {
-        let stm = pos.side_to_move();
-        accumulators.evaluate_perspective(&self.feature_transformer, pos, caches, WHITE);
-        accumulators.evaluate_perspective(&self.feature_transformer, pos, caches, BLACK);
-
-        let accumulation = &accumulators.latest().accumulation;
         let mut transformed = MaybeUninit::<Aligned<[u8; L1]>>::uninit();
-        let mut nnz_info = NnzInfo::default();
-        let perspectives = [stm, !stm];
-        for (p, perspective) in perspectives.into_iter().enumerate() {
-            ChessFeatureTransformer::transform_perspective(
-                &accumulation[perspective.idx()],
-                &mut transformed,
-                p,
-                &mut nnz_info,
-            );
-        }
-        // SAFETY: both halves of `transformed` were written above.
+        let nnz_info = self.transform(pos, accumulators, caches, &mut transformed);
+        // SAFETY: both halves of `transformed` were written by `transform`.
         let features = unsafe { &transformed.assume_init_ref().0 };
 
         let raw = pos_raw_layer_stack(pos);
@@ -956,22 +952,9 @@ impl AntichessNetwork {
         accumulators: &mut AntichessAccumulators,
         caches: &mut AntichessCaches,
     ) -> NnueEvalTrace<LAYER_STACKS> {
-        let stm = pos.side_to_move();
-        accumulators.evaluate_perspective(&self.feature_transformer, pos, caches, WHITE);
-        accumulators.evaluate_perspective(&self.feature_transformer, pos, caches, BLACK);
-
-        let accumulation = &accumulators.latest().accumulation;
         let mut transformed = MaybeUninit::<Aligned<[u8; L1]>>::uninit();
-        let mut nnz_info = NnzInfo::default();
-        for (p, perspective) in [stm, !stm].into_iter().enumerate() {
-            ChessFeatureTransformer::transform_perspective(
-                &accumulation[perspective.idx()],
-                &mut transformed,
-                p,
-                &mut nnz_info,
-            );
-        }
-        // SAFETY: both halves of `transformed` were written above.
+        let nnz_info = self.transform(pos, accumulators, caches, &mut transformed);
+        // SAFETY: both halves of `transformed` were written by `transform`.
         let features = unsafe { &transformed.assume_init_ref().0 };
 
         let mut positional = [VALUE_ZERO; LAYER_STACKS];
@@ -987,10 +970,6 @@ impl AntichessNetwork {
             correct_bucket,
             layer_stacks: self.stored_layer_stacks,
         }
-    }
-
-    pub fn stored_layer_stacks(&self) -> usize {
-        self.stored_layer_stacks
     }
 }
 
@@ -1082,7 +1061,7 @@ mod tests {
         let bytes = net.write(b"antichess-test");
         let (loaded, desc) = AntichessNetwork::read(&bytes).expect("valid antichess network");
         assert_eq!(desc, b"antichess-test");
-        assert_eq!(loaded.stored_layer_stacks(), 4);
+        assert_eq!(loaded.stored_layer_stacks, 4);
         assert_eq!(loaded.write(b"antichess-test"), bytes);
 
         // Must not parse as chess, Three-check, or Crazyhouse.
@@ -1346,49 +1325,5 @@ mod tests {
             }
         }
         assert!(checked > 5000, "{checked}");
-    }
-
-    /// varifish's values and first layers of the positions in a file, a FEN
-    /// a line, by the network of another file, hashed as provari's
-    /// `matches_the_engine` hashes its own (FNV-1a of "value layer\n" a
-    /// position, the layer in hexadecimal): provari's test values are these.
-    /// `VARIFISH_NETWORK` and `VARIFISH_FENS` name the files; a file of a few
-    /// lines has each value printed.
-    #[test]
-    #[ignore]
-    fn evaluates_positions_of_a_file() {
-        let bytes = std::fs::read(std::env::var("VARIFISH_NETWORK").unwrap()).unwrap();
-        let fens = std::fs::read_to_string(std::env::var("VARIFISH_FENS").unwrap()).unwrap();
-        let (net, _) = AntichessNetwork::read(&bytes).expect("an Antichess network");
-        let lines: Vec<&str> = fens.lines().filter(|line| !line.is_empty()).collect();
-        let (mut hash, mut positions) = (0xcbf2_9ce4_8422_2325u64, 0usize);
-        for fen in &lines {
-            let pos = Position::<Antichess>::from_fen(fen, false).unwrap();
-            let mut acc = AntichessAccumulators::new_stack();
-            let mut caches = AntichessCaches::new(Some(&net));
-            let value = net.evaluate(&pos, &mut acc, &mut caches);
-            let stm = pos.side_to_move();
-            let mut transformed = MaybeUninit::<Aligned<[u8; L1]>>::uninit();
-            let mut nnz_info = NnzInfo::default();
-            for (p, perspective) in [stm, !stm].into_iter().enumerate() {
-                ChessFeatureTransformer::transform_perspective(
-                    &acc.latest().accumulation[perspective.idx()],
-                    &mut transformed,
-                    p,
-                    &mut nnz_info,
-                );
-            }
-            // SAFETY: both halves of `transformed` were written above.
-            let layer = unsafe { &transformed.assume_init_ref().0 };
-            let layer: String = layer.iter().map(|value| format!("{value:02x}")).collect();
-            for byte in format!("{value} {layer}\n").bytes() {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            positions += 1;
-            if lines.len() <= 20 {
-                println!("{value} {fen}");
-            }
-        }
-        println!("positions {positions} hash {hash:#018x}");
     }
 }

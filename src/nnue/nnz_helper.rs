@@ -86,6 +86,7 @@ pub struct NnzCursor<'a> {
     indices: __m512i,
     count: usize,
     // A perspective's L1 / 8 chunks fill L1 / 128 vectors
+    #[cfg(debug_assertions)]
     vectors_left: usize,
 }
 
@@ -110,13 +111,17 @@ impl NnzInfo {
         unsafe { std::slice::from_raw_parts(self.nnz.as_ptr().cast(), self.count) }
     }
 
+    /// Creates a cursor for `perspective` (`0` then `1`, each at most once per `NnzInfo`).
+    #[inline(always)]
     pub fn make_cursor(&mut self, perspective: usize) -> NnzCursor<'_> {
+        debug_assert!(self.count <= perspective * (L1 / 8));
         let count = self.count;
         NnzCursor {
             info: self,
-            // SAFETY: the row is a vector.
+            // SAFETY: the row is a full 512-bit vector.
             indices: unsafe { _mm512_loadu_si512(INDICES.0[perspective].as_ptr().cast()) },
             count,
+            #[cfg(debug_assertions)]
             vectors_left: L1 / 128,
         }
     }
@@ -124,11 +129,19 @@ impl NnzInfo {
 
 #[cfg(use_avx512)]
 impl NnzCursor<'_> {
+    /// Records non-zero 4-byte chunks from two consecutive output vectors.
+    ///
+    /// # Safety
+    /// The cursor must be created once per perspective (`0`, then `1`) on a fresh
+    /// `NnzInfo`, and `record2` called at most `L1 / 256` times per cursor so that
+    /// `self.count <= L1 / 4 - 32` and all recorded indices stay below `L1 / 4`.
     #[inline(always)]
-    pub fn record2(&mut self, neurons1: VecT, neurons2: VecT) {
-        // Keeps the stores within the list, and the indices below L1 / 4.
-        assert!(self.vectors_left >= 2 && self.count <= L1 / 4 - 32);
-        self.vectors_left -= 2;
+    pub unsafe fn record2(&mut self, neurons1: VecT, neurons2: VecT) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(self.vectors_left >= 2 && self.count <= L1 / 4 - 32);
+            self.vectors_left -= 2;
+        }
 
         #[cfg(use_avx512icl)]
         unsafe {
@@ -141,7 +154,8 @@ impl NnzCursor<'_> {
             // Not _mm512_mask_compressstoreu_epi16(), 256 µops on Zen 4 as
             // Stockfish notes.
             let nnz_v = _mm512_maskz_compress_epi16(nnz_mask, self.indices);
-            // SAFETY: the assertion above leaves room for 32 indices.
+            // SAFETY: caller guarantees at most L1 / 256 calls per perspective,
+            // leaving room for 32 indices at `self.count`.
             _mm512_storeu_si512(self.info.nnz.as_mut_ptr().add(self.count).cast(), nnz_v);
 
             self.count += nnz_mask.count_ones() as usize;
@@ -156,7 +170,8 @@ impl NnzCursor<'_> {
                 // Get a bitmask and gather non zero indices
                 let nnz_mask = _mm512_test_epi32_mask(neurons, neurons);
                 let nnz_v = _mm512_maskz_compress_epi32(nnz_mask, self.indices);
-                // SAFETY: the assertion above leaves room for 16 indices.
+                // SAFETY: caller guarantees at most L1 / 256 calls per perspective,
+                // leaving room for 16 indices per vector at `self.count`.
                 _mm512_mask_cvtepi32_storeu_epi16(
                     self.info.nnz.as_mut_ptr().add(self.count).cast(),
                     0xFFFF,
@@ -185,7 +200,10 @@ pub struct NnzInfo {
 
 #[cfg(all(record_nnz, not(use_avx512)))]
 pub struct NnzCursor<'a> {
-    out: &'a mut [u8],
+    out: *mut u8,
+    #[cfg(debug_assertions)]
+    remaining: usize,
+    _marker: std::marker::PhantomData<&'a mut [u8]>,
 }
 
 #[cfg(all(record_nnz, not(use_avx512)))]
@@ -203,17 +221,28 @@ impl NnzInfo {
         &self.bitset
     }
 
+    #[inline(always)]
     pub fn make_cursor(&mut self, perspective: usize) -> NnzCursor<'_> {
+        let slice = &mut self.bitset[perspective * L1 / 64..];
         NnzCursor {
-            out: &mut self.bitset[perspective * L1 / 64..],
+            out: slice.as_mut_ptr(),
+            #[cfg(debug_assertions)]
+            remaining: slice.len(),
+            _marker: std::marker::PhantomData,
         }
     }
 }
 
 #[cfg(all(record_nnz, not(use_avx512)))]
 impl NnzCursor<'_> {
+    /// Records non-zero 4-byte chunks from two consecutive output vectors.
+    ///
+    /// # Safety
+    /// Caller must call `record2` at most `(L1 / 2) / (2 * size_of::<VecT>())`
+    /// times per perspective cursor so writes stay within the perspective's
+    /// slice of `NnzInfo::bitset`.
     #[inline(always)]
-    pub fn record2(&mut self, neurons1: VecT, neurons2: VecT) {
+    pub unsafe fn record2(&mut self, neurons1: VecT, neurons2: VecT) {
         #[cfg(use_neon)]
         unsafe {
             static MASK8: [u16; 8] = [1, 16, 2, 32, 4, 64, 8, 128];
@@ -227,40 +256,56 @@ impl NnzCursor<'_> {
             let packed = vtrn1q_u16(vreinterpretq_u16_u32(t1), vreinterpretq_u16_u32(t2));
             let bits = vandq_u16(packed, vld1q_u16(MASK8.as_ptr()));
 
-            self.out[0] = vaddvq_u16(bits) as u8;
+            self.write_byte(0, vaddvq_u16(bits) as u8);
             self.advance(1);
         }
         #[cfg(use_simd128)]
-        {
+        unsafe {
             // A vector holds 4 chunks, so the two fill a byte
             let zero = i32x4_splat(0);
-            self.out[0] = i32x4_bitmask(i32x4_ne(neurons1, zero))
-                | i32x4_bitmask(i32x4_ne(neurons2, zero)) << 4;
+            self.write_byte(
+                0,
+                i32x4_bitmask(i32x4_ne(neurons1, zero))
+                    | i32x4_bitmask(i32x4_ne(neurons2, zero)) << 4,
+            );
             self.advance(1);
         }
         #[cfg(use_avx2)]
-        {
+        unsafe {
             use super::simd::vec_nnz;
 
             // A byte of a mask per vector of 8 chunks
-            self.out[0] = vec_nnz(neurons1) as u8;
-            self.out[1] = vec_nnz(neurons2) as u8;
+            self.write_byte(0, vec_nnz(neurons1) as u8);
+            self.write_byte(1, vec_nnz(neurons2) as u8);
             self.advance(2);
         }
         #[cfg(all(use_ssse3, not(use_avx2)))]
-        {
+        unsafe {
             use super::simd::vec_nnz;
 
             // A vector holds 4 chunks, so the two fill a byte
-            self.out[0] = (vec_nnz(neurons1) | vec_nnz(neurons2) << 4) as u8;
+            self.write_byte(0, (vec_nnz(neurons1) | vec_nnz(neurons2) << 4) as u8);
             self.advance(1);
         }
     }
 
     #[inline(always)]
-    fn advance(&mut self, bytes: usize) {
-        let out = std::mem::take(&mut self.out);
-        self.out = &mut out[bytes..];
+    unsafe fn write_byte(&mut self, offset: usize, value: u8) {
+        #[cfg(debug_assertions)]
+        debug_assert!(offset < self.remaining);
+        // SAFETY: caller guarantees writes stay within the perspective's bitset slice.
+        unsafe { self.out.add(offset).write(value) };
+    }
+
+    #[inline(always)]
+    unsafe fn advance(&mut self, bytes: usize) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(bytes <= self.remaining);
+            self.remaining -= bytes;
+        }
+        // SAFETY: caller guarantees writes stay within the perspective's bitset slice.
+        self.out = unsafe { self.out.add(bytes) };
     }
 }
 
@@ -290,8 +335,10 @@ impl NnzInfo {
 
 #[cfg(all(vector, not(record_nnz)))]
 impl NnzCursor {
+    /// # Safety
+    /// Matches the `record2` signature on targets that record non-zero chunks.
     #[inline(always)]
-    pub fn record2(&mut self, _neurons1: VecT, _neurons2: VecT) {}
+    pub unsafe fn record2(&mut self, _neurons1: VecT, _neurons2: VecT) {}
 }
 
 impl Default for NnzInfo {
@@ -312,12 +359,13 @@ impl NnzInfo {
             let mut cursor = info.make_cursor(perspective);
             let bytes = &input[perspective * L1 / 2..(perspective + 1) * L1 / 2];
             for pair in bytes.as_chunks::<{ 2 * size_of::<VecT>() }>().0 {
-                // SAFETY: each half of the pair holds a vector.
-                let (neurons1, neurons2) = unsafe {
+                // SAFETY: each half of the pair holds a vector, and the loop
+                // runs `(L1 / 2) / (2 * size_of::<VecT>())` times per perspective.
+                unsafe {
                     let at = pair.as_ptr().cast::<VecT>();
-                    (at.read_unaligned(), at.add(1).read_unaligned())
-                };
-                cursor.record2(neurons1, neurons2);
+                    let (neurons1, neurons2) = (at.read_unaligned(), at.add(1).read_unaligned());
+                    cursor.record2(neurons1, neurons2);
+                }
             }
         }
         let _ = input;

@@ -757,7 +757,7 @@ mod tests {
     }
 
     const NETWORK_INFO: &str = concat!(
-        "info string NNUE evaluation using chess-684d0e60e71d.nnue \
+        "info string NNUE evaluation using chess-cffaa7088d7d.nnue \
          (135MiB, (131952, 1024, 32, 32, 1))\n",
         replica!()
     );
@@ -882,12 +882,12 @@ mod tests {
                 "readyok\n{}\
                  info string ERROR: Network evaluation parameters compatible with the engine \
                  must be available.\n\
-                 info string ERROR: The network file chess-684d0e60e71d.nnue was not loaded \
+                 info string ERROR: The network file chess-cffaa7088d7d.nnue was not loaded \
                  successfully.\n\
                  info string ERROR: The UCI option EvalFile might need to specify the full \
                  path, including the directory name, to the network file.\n\
                  info string ERROR: The default net can be downloaded from: \
-                 https://github.com/aiorla/varifish/releases/download/networks/chess-684d0e60e71d.nnue\n\
+                 https://github.com/aiorla/varifish/releases/download/networks/chess-cffaa7088d7d.nnue\n\
                  info string ERROR: The engine will be terminated now.\n",
                 go_info(1)
             )

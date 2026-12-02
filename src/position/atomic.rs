@@ -133,7 +133,7 @@ impl<V: Variant> Position<V> {
 
         let us = self.side_to_move;
         let them = !us;
-        st.check_squares = [Bitboard::EMPTY; PIECE_TYPE_NB];
+        st.check_squares = [Bitboard::EMPTY; super::STATE_PIECE_TYPES];
         if self.has_king(us) && self.has_king(them) {
             let ksq = self.king_square(them);
             if !adjacent(ksq, self.king_square(us)) {
@@ -236,53 +236,112 @@ impl<V: Variant> Position<V> {
         }
 
         let us = self.side_to_move;
+        let them = !us;
         let up = pawn_push(us);
-        let empty_squares = !self.pieces();
-        let seventh_rank = if us == WHITE { RANK_7_BB } else { RANK_2_BB };
-        let third_rank = if us == WHITE { RANK_3_BB } else { RANK_6_BB };
-        let pawns_on_7 = self.pieces_cpt(us, PAWN) & seventh_rank;
-        let pawns_not_on_7 = self.pieces_cpt(us, PAWN) & !seventh_rank;
-        let blockers = self.blockers_for_king(us);
+        let occ = self.pieces();
+        let empty_squares = !occ;
+        let ksq = self.king_square(us);
+        let their_ksq = self.king_square(them);
         let in_check = self.in_check();
+        let blockers = if adjacent(ksq, their_ksq) {
+            Bitboard::EMPTY
+        } else {
+            self.blockers_for_king(us)
+        };
 
-        // Out of check, a piece other than the king that does not alone keep
-        // a slider off it cannot expose the king by moving without capture.
-        let legal_non_king =
-            |m: Move| (!in_check && !blockers.has(m.from_sq())) || self.atomic_is_legal(m);
+        if !in_check {
+            // Any unpinned pawn, or a pawn pinned along the king's file, can
+            // push (or promote quietly) whenever the square ahead is empty; a
+            // double push is only possible when the single push already is.
+            let pushable_pawns = self.pieces_cpt(us, PAWN) & (!blockers | file_bb(ksq.file()));
+            if (shift(pushable_pawns, up) & empty_squares).any() {
+                return true;
+            }
 
-        let single_pushes = shift(pawns_not_on_7, up) & empty_squares;
-        let double_pushes = shift(single_pushes & third_rank, up) & empty_squares;
-        if single_pushes
-            .into_iter()
-            .any(|to| legal_non_king(Move::new(to - up, to)))
-            || double_pushes
-                .into_iter()
-                .any(|to| legal_non_king(Move::new(to - up - up, to)))
-        {
-            return true;
+            // An unpinned slider has a legal quiet move iff one of its
+            // adjacent squares on a ray is empty.
+            let unpinned = !blockers;
+            let rq = self.pieces_cpt2(us, ROOK, QUEEN) & unpinned;
+            if rq.any()
+                && ((shift(rq, NORTH) | shift(rq, SOUTH) | shift(rq, EAST) | shift(rq, WEST))
+                    & empty_squares)
+                    .any()
+            {
+                return true;
+            }
+            let bq = self.pieces_cpt2(us, BISHOP, QUEEN) & unpinned;
+            if bq.any()
+                && ((shift(bq, NORTH_EAST)
+                    | shift(bq, NORTH_WEST)
+                    | shift(bq, SOUTH_EAST)
+                    | shift(bq, SOUTH_WEST))
+                    & empty_squares)
+                    .any()
+            {
+                return true;
+            }
+
+            for from in self.pieces_cpt(us, KNIGHT) & unpinned {
+                if (pseudo_attacks(KNIGHT, from) & empty_squares).any() {
+                    return true;
+                }
+            }
+
+            // A pinned slider can still move quietly along its pin line.
+            for from in self.pieces_cpt2(us, ROOK, QUEEN) & blockers {
+                if (attacks_bb(ROOK, from, occ) & empty_squares & line_bb(ksq, from)).any() {
+                    return true;
+                }
+            }
+            for from in self.pieces_cpt2(us, BISHOP, QUEEN) & blockers {
+                if (attacks_bb(BISHOP, from, occ) & empty_squares & line_bb(ksq, from)).any() {
+                    return true;
+                }
+            }
         }
 
-        // Whatever it promotes to, a pawn leaves and occupies the same squares.
-        if (shift(pawns_on_7, up) & empty_squares)
-            .into_iter()
-            .any(|to| legal_non_king(Move::make(PROMOTION, to - up, to, QUEEN)))
-        {
+        // King moves: adjacent to the other king is always safe; otherwise the
+        // destination must not be attacked once the king steps onto it.
+        let king_targets = pseudo_attacks(KING, ksq) & empty_squares;
+        if (king_targets & pseudo_attacks(KING, their_ksq)).any() {
             return true;
         }
+        let occ_no_king = occ ^ ksq;
+        let enemy = self.pieces_c(them);
+        for to in king_targets {
+            if (self.attackers_to_occ(to, occ_no_king | to) & enemy).is_empty() {
+                return true;
+            }
+        }
 
-        for pt in [KNIGHT, BISHOP, ROOK, QUEEN, KING] {
-            for from in self.pieces_cpt(us, pt) {
-                for to in attacks_bb(pt, from, self.pieces()) & empty_squares {
-                    let m = Move::new(from, to);
-                    if if pt == KING {
-                        self.atomic_is_legal(m)
-                    } else {
-                        legal_non_king(m)
-                    } {
+        if in_check {
+            let checkers = self.checkers();
+            if checkers.more_than_one() {
+                return false;
+            }
+            let block_squares = between_bb(ksq, checkers.lsb()) & empty_squares;
+            if block_squares.is_empty() {
+                return false;
+            }
+            let unpinned = !blockers;
+            let unpinned_pawns = self.pieces_cpt(us, PAWN) & unpinned;
+            let single_pushes = shift(unpinned_pawns, up) & empty_squares;
+            let third_rank = if us == WHITE { RANK_3_BB } else { RANK_6_BB };
+            if (single_pushes & block_squares).any()
+                || (shift(single_pushes & third_rank, up) & block_squares).any()
+            {
+                return true;
+            }
+            let block_pieces =
+                self.pieces_c(us) & !self.pieces_pt(PAWN) & !self.pieces_pt(KING) & unpinned;
+            if block_pieces.any() {
+                for sq in block_squares {
+                    if (self.attackers_to_occ(sq, occ) & block_pieces).any() {
                         return true;
                     }
                 }
             }
+            return false;
         }
 
         self.can_castle(castling_rights_of(us, ANY_CASTLING))
@@ -296,7 +355,7 @@ impl<V: Variant> Position<V> {
                     && self.can_castle(cr)
                     && self.atomic_is_legal(Move::make(
                         CASTLING,
-                        self.king_square(us),
+                        ksq,
                         self.castling_rook_square(cr),
                         KNIGHT,
                     ))
@@ -1354,6 +1413,8 @@ fn make_promotions<const T: GenType, const ENEMY: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::misc::Prng;
+    use crate::movegen::ALL;
 
     #[test]
     fn blast_checks() {
@@ -1372,5 +1433,122 @@ mod tests {
         assert!(!blast_check("8/8/8/8/8/2k5/1N6/K7 w - - 0 1"));
         // Nor when no piece next to the king is attacked.
         assert!(!blast_check("2r4k/8/8/8/8/8/1N6/K7 w - - 0 1"));
+    }
+
+    fn assert_has_legal_matches_movelist(pos: &Position<Atomic>, label: &str) {
+        let moves = MoveList::new::<ALL>(pos);
+        let expected_move = !moves.is_empty();
+        let expected_quiet = moves.iter().any(|&m| !pos.capture(m));
+        assert_eq!(
+            pos.atomic_has_legal_quiet(),
+            expected_quiet,
+            "atomic_has_legal_quiet mismatch ({label}): {}",
+            pos.fen()
+        );
+        assert_eq!(
+            pos.atomic_has_legal_move(),
+            expected_move,
+            "atomic_has_legal_move mismatch ({label}): {}",
+            pos.fen()
+        );
+    }
+
+    #[test]
+    fn has_legal_quiet_matches_movelist_on_edge_cases() {
+        let cases: &[(&str, bool, bool, bool)] = &[
+            // (fen, chess960, expected_quiet, expected_move)
+            // Pure stalemate: king boxed in by rooks, no pawns/pieces
+            ("7k/8/8/8/8/1r6/2r5/K7 w - - 0 1", false, false, false),
+            // Stalemate: pawn on b2 pinned on a1-f6 diagonal (cannot push), a2/b1 covered
+            ("7k/8/5b2/8/2b5/8/1P1n4/K7 w - - 0 1", false, false, false),
+            // Pawn pinned along the king's file CAN push
+            ("rr5k/8/8/8/8/8/P7/K7 w - - 0 1", false, true, true),
+            // Diagonal-pinned pawn becomes unpinned when kings are adjacent
+            ("8/8/5b2/8/8/8/kP6/K7 w - - 0 1", false, true, true),
+            // Pinned knight cannot move, boxed-in king -> stalemate
+            ("7k/8/5b2/8/2b5/8/1N1n4/K7 w - - 0 1", false, false, false),
+            // Pinned rook on file CAN move along pin ray
+            ("rr5k/8/8/8/8/8/R7/K7 w - - 0 1", false, true, true),
+            // Pinned rook on diagonal CANNOT move along pin ray -> stalemate
+            ("7k/8/5b2/8/2b5/8/1R1n4/K7 w - - 0 1", false, false, false),
+            // Pinned bishop on diagonal CAN move along pin ray
+            ("7k/8/5b2/8/2b5/8/1B1n4/K7 w - - 0 1", false, true, true),
+            // Capture-only position: a2xb3 is legal, no quiet moves exist
+            ("7k/8/8/8/8/pp6/P1rn4/K7 w - - 0 1", false, false, true),
+            // In check: double check, no king escape -> mate (no quiet)
+            ("r6k/8/5b2/8/8/1r6/2r5/K7 w - - 0 1", false, false, false),
+            // In check: single check, blocked ONLY by double pawn push (d2-d4)
+            ("7k/8/8/1r6/K6r/1r6/3P4/8 w - - 0 1", false, true, true),
+            // In check: single check, blocked ONLY by quiet promotion (e7-e8)
+            ("K6r/4P2k/8/8/8/8/1r6/8 w - - 0 1", false, true, true),
+            // In check: single check, only knight can block
+            ("K6r/1r5k/2N5/8/8/8/8/8 w - - 0 1", false, true, true),
+            // In check: single check, king escapes by stepping adjacent to enemy king
+            ("r7/8/8/8/8/8/1r6/K1k5 w - - 0 1", false, true, true),
+            // Quiet promotion as sole legal quiet move out of check
+            ("7k/4P3/8/8/8/1r6/2r5/K7 w - - 0 1", false, true, true),
+            // Black side: double push blocking check (d7-d5)
+            ("8/3p4/1R6/k6R/1R6/8/8/7K b - - 0 1", false, true, true),
+            // Chess960: castling is the sole legal quiet move (king boxed on g1,
+            // rook on h1 blocked by h2/h3 pawns, f1/f2/g2 covered).
+            ("k7/8/8/8/8/5r1p/r6P/6KR w H - 0 1", true, true, true),
+        ];
+
+        for &(fen, chess960, expected_quiet, expected_move) in cases {
+            let pos = Position::<Atomic>::from_fen(fen, chess960).unwrap();
+            assert_has_legal_matches_movelist(&pos, "edge-case");
+            assert_eq!(pos.atomic_has_legal_quiet(), expected_quiet, "{fen}");
+            assert_eq!(pos.atomic_has_legal_move(), expected_move, "{fen}");
+        }
+
+        // After an explosion removes a king, neither quiet nor any legal move exists.
+        let mut pos =
+            Position::<Atomic>::from_fen("6nk/8/5N2/8/8/8/8/4K3 w - - 0 1", false).unwrap();
+        let blow = Move::new(Square::F6, Square::G8);
+        assert!(pos.legal(blow));
+        pos.do_move(blow, false, &mut AtomicDirties::default());
+        assert!(!pos.has_king(BLACK));
+        assert!(!pos.atomic_has_legal_quiet());
+        assert!(!pos.atomic_has_legal_move());
+    }
+
+    #[test]
+    fn has_legal_quiet_matches_movelist_on_random_games() {
+        let starts: &[(&str, bool)] = &[
+            (START_FEN, false),
+            (
+                "rn2kb1r/1pp1p2p/p2q1pp1/3P4/2P3b1/4PN2/PP3PPP/R2QKB1R b KQkq - 0 1",
+                false,
+            ),
+            ("8/8/8/8/8/8/2k5/rR4KR w KQ - 0 1", true),
+            ("Rr2k1rR/3K4/3p4/8/8/8/7P/8 w kq - 0 1", true),
+            ("7k/8/8/2pBn3/3r4/2PQN3/8/K7 w - - 0 1", false),
+            ("4k3/3ppp2/8/8/8/8/3PPP2/4K3 w - - 0 1", false),
+        ];
+        let mut rng = Prng::new(0xA701_C123);
+        let mut checked = 0usize;
+        let mut no_quiet = 0usize;
+        let mut in_checks = 0usize;
+        for &(fen, chess960) in starts {
+            for _ in 0..25 {
+                let mut pos = Position::<Atomic>::from_fen(fen, chess960).unwrap();
+                for _ in 0..80 {
+                    assert_has_legal_matches_movelist(&pos, "random-game");
+                    checked += 1;
+                    no_quiet += (!pos.atomic_has_legal_quiet()) as usize;
+                    in_checks += pos.in_check() as usize;
+                    let moves = MoveList::new::<ALL>(&pos);
+                    if moves.is_empty() {
+                        break;
+                    }
+                    let mv = moves.as_slice()[rng.rand64() as usize % moves.len()];
+                    let gives_check = pos.gives_check(mv);
+                    pos.do_move(mv, gives_check, &mut AtomicDirties::default());
+                }
+            }
+        }
+        assert!(checked > 2000, "checked={checked}");
+        assert!(no_quiet > 0, "expected positions with no legal quiet moves");
+        assert!(in_checks > 0, "expected in-check positions");
     }
 }

@@ -259,20 +259,23 @@ fn generate_pawn_moves<const US: u8, const T: GenType, V: Variant>(
 
     // Promotions and underpromotions
     if pawns_on_7.any() {
-        let b1 = shift(pawns_on_7 & can_capture_right, up_right) & enemies;
-        let b2 = shift(pawns_on_7 & can_capture_left, up_left) & enemies;
+        if T != QUIETS {
+            let b1 = shift(pawns_on_7 & can_capture_right, up_right) & enemies;
+            let b2 = shift(pawns_on_7 & can_capture_left, up_left) & enemies;
+
+            for to in b1 {
+                make_promotions::<T, true>(moves, to, up_right);
+            }
+
+            for to in b2 {
+                make_promotions::<T, true>(moves, to, up_left);
+            }
+        }
+
         let mut b3 = shift(pawns_on_7 & pushable, up) & empty_squares;
 
         if T == EVASIONS {
             b3 &= target;
-        }
-
-        for to in b1 {
-            make_promotions::<T, true>(moves, to, up_right);
-        }
-
-        for to in b2 {
-            make_promotions::<T, true>(moves, to, up_left);
         }
 
         for to in b3 {

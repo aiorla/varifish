@@ -170,25 +170,29 @@ universal-lib:
 # another program, as Intel's SDE runs one whose instructions the machine
 # lacks, as in Stockfish's profile-build. A universal build's benches run
 # with VARIFISH_ARCH set to each of BOLT_ARCHES, the builds whose code BOLT
-# lays out by them: by default those that releases lay out, as below.
+# lays out by them: by default all of them, each skipped where the processor
+# (or RUN_PREFIX) lacks its instructions. Any build left out keeps the code
+# LLVM laid out.
 LLVM_BOLT ?= llvm-bolt-20
 MERGE_FDATA ?= merge-fdata-20
 BOLT_DIR = target/$(ARCH)-bolt
 BOLT_FLAGS = -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions \
 	-split-all-cold -split-eh -dyno-stats -icf=all -use-gnu-stack
-BOLT_ARCHES ?= $(filter x86-64-avx2 x86-64-bmi2,$(UNIVERSAL_ARCHES))
+BOLT_ARCHES ?= $(UNIVERSAL_ARCHES)
 
-# The benches of one profiled run: $(1) the ARCH it runs, or none.
+# The benches of one profiled run: $(1) the ARCH it runs, or none. Each
+# line ends early, with success, if the processor lacks that ARCH.
+BOLT_HAS = $(if $(1),VARIFISH_ARCH=$(1) $(RUN_PREFIX) $(BOLT_DIR)/instrumented quit > /dev/null 2>&1 || exit 0;)
 define BOLT_BENCHES
-	printf 'setoption name EvalFile value %s\nbench\nquit\n' nets/$(CHESS_NET) \
+	$(call BOLT_HAS,$(1)) printf 'setoption name EvalFile value %s\nbench\nquit\n' nets/$(CHESS_NET) \
 		| $(if $(1),VARIFISH_ARCH=$(1)) $(RUN_PREFIX) $(BOLT_DIR)/instrumented > $(BOLT_DIR)/$(if $(1),$(1)-)chess.txt 2>&1
-	printf 'setoption name UCI_Variant value atomic\nsetoption name EvalFile value %s\nbench 16 1 17\nquit\n' nets/$(ATOMIC_NET) \
+	$(call BOLT_HAS,$(1)) printf 'setoption name UCI_Variant value atomic\nsetoption name EvalFile value %s\nbench 16 1 17\nquit\n' nets/$(ATOMIC_NET) \
 		| $(if $(1),VARIFISH_ARCH=$(1)) $(RUN_PREFIX) $(BOLT_DIR)/instrumented > $(BOLT_DIR)/$(if $(1),$(1)-)atomic.txt 2>&1
-	printf 'setoption name UCI_Variant value 3check\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(THREE_CHECK_NET) \
+	$(call BOLT_HAS,$(1)) printf 'setoption name UCI_Variant value 3check\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(THREE_CHECK_NET) \
 		| $(if $(1),VARIFISH_ARCH=$(1)) $(RUN_PREFIX) $(BOLT_DIR)/instrumented > $(BOLT_DIR)/$(if $(1),$(1)-)3check.txt 2>&1
-	printf 'setoption name UCI_Variant value crazyhouse\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(CRAZYHOUSE_NET) \
+	$(call BOLT_HAS,$(1)) printf 'setoption name UCI_Variant value crazyhouse\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(CRAZYHOUSE_NET) \
 		| $(if $(1),VARIFISH_ARCH=$(1)) $(RUN_PREFIX) $(BOLT_DIR)/instrumented > $(BOLT_DIR)/$(if $(1),$(1)-)crazyhouse.txt 2>&1
-	printf 'setoption name UCI_Variant value antichess\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(ANTICHESS_NET) \
+	$(call BOLT_HAS,$(1)) printf 'setoption name UCI_Variant value antichess\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(ANTICHESS_NET) \
 		| $(if $(1),VARIFISH_ARCH=$(1)) $(RUN_PREFIX) $(BOLT_DIR)/instrumented > $(BOLT_DIR)/$(if $(1),$(1)-)antichess.txt 2>&1
 
 endef
@@ -232,13 +236,13 @@ tablebases:
 # src/nnue/atomic.rs, threecheck.rs, crazyhouse.rs and antichess.rs name,
 # which varifish's `networks` release has, each checked against its whole
 # SHA-256: the builds embed none, and `make bolt` profiles each variant's
-# bench on its own. Chess's is Stockfish's nn-684d0e60e71d.nnue, unchanged.
-CHESS_NET = chess-684d0e60e71d.nnue
+# bench on its own. Chess's is Stockfish's nn-cffaa7088d7d.nnue, unchanged.
+CHESS_NET = chess-cffaa7088d7d.nnue
 ATOMIC_NET = atomic-b0d279b9e021.nnue
 THREE_CHECK_NET = 3check-ae396b7e8123.nnue
 CRAZYHOUSE_NET = crazyhouse-b39a7a9b9831.nnue
 ANTICHESS_NET = antichess-9dde4091383a.nnue
-$(CHESS_NET)_SHA256 = 684d0e60e71dc6a995cc5026fa623d46b96ae52931894609e981914cf3dd3d94
+$(CHESS_NET)_SHA256 = cffaa7088d7df0b0399bab6b7cc9116f928262890d32f9d28cdfe8a118709ee4
 $(ATOMIC_NET)_SHA256 = b0d279b9e02158c73f0eca6f24603c11789e3e029e39715d351a54193920a638
 $(THREE_CHECK_NET)_SHA256 = ae396b7e8123fd3923ecf781ef5b58b368303f404d41a7e5bc278d9941129dd1
 $(CRAZYHOUSE_NET)_SHA256 = b39a7a9b9831241fda4df559e151a754779adfa4801e78b873ef50656fb7f3ab

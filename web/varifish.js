@@ -68,7 +68,7 @@ export async function start({ wasm, files = {}, memoryMB, onLine = () => {}, onE
     shared[name] = copy;
   }
 
-  // Standard input: a ring of bytes, with [written, read, closed, sequence]
+  // Standard input: a ring of bytes, with [written, read, unused, sequence]
   const stdin = new SharedArrayBuffer(16 + MB);
   const control = new Int32Array(stdin, 0, 4);
   const ring = new Uint8Array(stdin, 16);

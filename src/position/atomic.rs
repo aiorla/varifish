@@ -700,6 +700,16 @@ impl Position<Atomic> {
             return false;
         }
 
+        // Outside check, a quiet move of a non-king that is not the sole
+        // blocker of an enemy slider cannot expose our king or explode anything.
+        if !self.in_check()
+            && pc.type_of() != KING
+            && self.empty(to)
+            && !self.blockers_for_king(us).has(from)
+        {
+            return true;
+        }
+
         self.atomic_is_legal(m)
     }
 

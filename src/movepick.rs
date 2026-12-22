@@ -634,7 +634,7 @@ impl<'a> MovePicker<'a> {
         };
         let ch = [shared.continuation(0); 6];
 
-        MovePicker::with(stage, Stage::Probcut, ttm, 0, th, ch, 0)
+        MovePicker::with(stage, Stage::Probcut, ttm, 0, th, ch, 1)
     }
 
     #[inline(always)]
@@ -765,6 +765,17 @@ impl<'a> MovePicker<'a> {
             let pc = pos.moved_piece(m);
             let pt = pc.type_of();
             let captured_piece = pos.piece_on(to);
+            if V::ATOMIC
+                && self.ply > 0
+                && m.type_of() == PROMOTION
+                && captured_piece.is_some()
+                && (m.promotion_type() != QUEEN
+                    || (self.tt_move.type_of() == PROMOTION
+                        && from == self.tt_move.from_sq()
+                        && to == self.tt_move.to_sq()))
+            {
+                continue;
+            }
 
             let value = if T == CAPTURES {
                 let capt_hist =

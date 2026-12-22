@@ -193,24 +193,37 @@ impl<V: Variant> Position<V> {
     pub(super) fn atomic_set_extra_bitboards(&self, st: &mut StateInfo<V>) {
         let us = self.side_to_move;
         let them = !us;
+        if self.has_king(us)
+            && self.has_king(them)
+            && !adjacent(self.king_square(them), self.king_square(us))
+        {
+            self.update_slider_blockers(WHITE, st);
+            self.update_slider_blockers(BLACK, st);
+            self.atomic_set_check_squares(st);
+            return;
+        }
+        st.check_squares = [Bitboard::EMPTY; super::STATE_PIECE_TYPES];
+        st.blockers_for_king = [Bitboard::EMPTY; COLOR_NB];
+        st.pinners = [Bitboard::EMPTY; COLOR_NB];
+        st.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
+    }
+
+    #[inline(always)]
+    pub(super) fn atomic_set_check_squares(&self, st: &mut StateInfo<V>) {
+        let us = self.side_to_move;
+        let them = !us;
         st.check_squares = [Bitboard::EMPTY; super::STATE_PIECE_TYPES];
         if self.has_king(us) && self.has_king(them) {
             let ksq = self.king_square(them);
             if !adjacent(ksq, self.king_square(us)) {
-                self.update_slider_blockers(WHITE, st);
-                self.update_slider_blockers(BLACK, st);
                 let (bishop_attacks, rook_attacks) = both_attacks_bb(ksq, self.pieces());
                 st.check_squares[PAWN.idx()] = pawn_attacks(them, ksq);
                 st.check_squares[KNIGHT.idx()] = pseudo_attacks(KNIGHT, ksq);
                 st.check_squares[BISHOP.idx()] = bishop_attacks;
                 st.check_squares[ROOK.idx()] = rook_attacks;
                 st.check_squares[QUEEN.idx()] = bishop_attacks | rook_attacks;
-                st.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
-                return;
             }
         }
-        st.blockers_for_king = [Bitboard::EMPTY; COLOR_NB];
-        st.pinners = [Bitboard::EMPTY; COLOR_NB];
         st.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
     }
 

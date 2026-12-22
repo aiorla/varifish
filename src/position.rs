@@ -1062,6 +1062,20 @@ impl<V: Variant> Position<V> {
 
         self.update_slider_blockers(WHITE, st);
         self.update_slider_blockers(BLACK, st);
+        self.set_check_squares(st);
+    }
+
+    #[inline(always)]
+    fn set_check_squares(&self, st: &mut StateInfo<V>) {
+        if V::ANTICHESS {
+            st.check_squares = [Bitboard::EMPTY; STATE_PIECE_TYPES];
+            st.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
+            return;
+        }
+        if V::ATOMIC {
+            self.atomic_set_check_squares(st);
+            return;
+        }
 
         let them = !self.side_to_move;
         let ksq = self.king_square(them);
@@ -1421,7 +1435,9 @@ impl<V: Variant> Position<V> {
 
         self.side_to_move = !self.side_to_move;
 
-        self.set_extra_bitboards(st);
+        // Null moves leave the board unchanged, so copied king blockers and
+        // pinners remain valid and only check squares need updating.
+        self.set_check_squares(st);
 
         st.repetition = 0;
         self.states.push();
@@ -1842,11 +1858,11 @@ impl<V: Variant> Position<V> {
     /// `repetition`. A null move starts a new repetition window.
     #[inline(always)]
     unsafe fn next_state_null<'a>(&mut self) -> &'a mut StateInfo<V> {
-        // SAFETY: the bytes before `blockers_for_king`, within a state; the
-        // caller keeps the rest of the contract.
+        // SAFETY: the bytes before `check_squares` (preserving `blockers_for_king`
+        // and `pinners`), within a state; the caller keeps the rest of the contract.
         unsafe {
             self.states
-                .next(std::mem::offset_of!(StateInfo<V>, blockers_for_king))
+                .next(std::mem::offset_of!(StateInfo<V>, check_squares))
         }
     }
 

@@ -613,11 +613,33 @@ fn fail(message: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Opens a tablebase file for reading, hinting random access on Windows as
+/// Stockfish does with `FILE_FLAG_RANDOM_ACCESS`.
+fn open_table_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_RANDOM_ACCESS)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
 /// A table file mapped into memory, which it reads at first access only.
 struct Mapping {
     ptr: std::ptr::NonNull<u8>,
     len: usize,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    handle: std::ptr::NonNull<std::ffi::c_void>,
+    #[cfg(not(any(unix, windows)))]
     _buffer: Vec<Chunk>,
 }
 
@@ -626,7 +648,7 @@ unsafe impl Send for Mapping {}
 // SAFETY: the mapping is only read.
 unsafe impl Sync for Mapping {}
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct Chunk([u8; 64]);
@@ -651,6 +673,36 @@ mod mmap {
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, length: usize) -> c_int;
         pub fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
+    }
+}
+
+#[cfg(windows)]
+mod mmap {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    pub const PAGE_READONLY: u32 = 0x02;
+    pub const FILE_MAP_READ: u32 = 0x04;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateFileMappingW(
+            file: Handle,
+            attributes: *mut c_void,
+            protect: u32,
+            max_size_high: u32,
+            max_size_low: u32,
+            name: *const u16,
+        ) -> Handle;
+        pub fn MapViewOfFile(
+            mapping: Handle,
+            desired_access: u32,
+            file_offset_high: u32,
+            file_offset_low: u32,
+            bytes_to_map: usize,
+        ) -> *mut c_void;
+        pub fn UnmapViewOfFile(base_address: *const c_void) -> i32;
+        pub fn CloseHandle(object: Handle) -> i32;
     }
 }
 
@@ -708,9 +760,44 @@ impl Mapping {
         }
     }
 
-    /// Elsewhere than on Unix, the file is read into memory aligned as a
-    /// mapping would be.
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn map(file: &File, len: usize, path: &Path) -> Mapping {
+        use std::os::windows::io::AsRawHandle;
+
+        let size = len as u64;
+        // SAFETY: a new read-only file mapping of the whole file, whose size is
+        // not zero. Like Stockfish, varifish expects table files not to change
+        // while they are mapped.
+        let handle = unsafe {
+            mmap::CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null_mut(),
+                mmap::PAGE_READONLY,
+                (size >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        let Some(handle) = std::ptr::NonNull::new(handle) else {
+            fail(&format!("Could not mmap() {}", path.display()));
+        };
+
+        // SAFETY: `handle` is a valid read-only file mapping of `len` bytes.
+        let ptr = unsafe { mmap::MapViewOfFile(handle.as_ptr(), mmap::FILE_MAP_READ, 0, 0, len) };
+        let Some(ptr) = std::ptr::NonNull::new(ptr.cast::<u8>()) else {
+            // SAFETY: `handle` was just created above and is not kept.
+            unsafe {
+                mmap::CloseHandle(handle.as_ptr());
+            }
+            fail(&format!("Could not mmap() {}", path.display()));
+        };
+
+        Mapping { ptr, len, handle }
+    }
+
+    /// Elsewhere than on Unix and Windows, the file is read into memory aligned
+    /// as a mapping would be.
+    #[cfg(not(any(unix, windows)))]
     fn map(file: &File, len: usize, path: &Path) -> Mapping {
         use std::io::Read;
 
@@ -742,6 +829,18 @@ impl Drop for Mapping {
         // SAFETY: the mapping is no longer read, as its table goes.
         unsafe {
             mmap::munmap(self.ptr.as_ptr().cast(), self.len);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: the view and mapping handle are no longer read, as their
+        // table goes.
+        unsafe {
+            mmap::UnmapViewOfFile(self.ptr.as_ptr().cast());
+            mmap::CloseHandle(self.handle.as_ptr());
         }
     }
 }
@@ -1253,7 +1352,7 @@ impl<V: Variant> Tables<V> {
     fn open(&self, name: &str) -> Option<(File, PathBuf)> {
         self.paths.iter().find_map(|path| {
             let path = path.join(name);
-            File::open(&path).ok().map(|file| (file, path))
+            open_table_file(&path).ok().map(|file| (file, path))
         })
     }
 
@@ -1359,7 +1458,7 @@ impl<V: Variant> Tables<V> {
         e.files[T]
             .get_or_init(|| {
                 let (file, path, magic, label) = if let Some((ref path, magic)) = e.file_paths[T] {
-                    let file = File::open(path).ok()?;
+                    let file = open_table_file(path).ok()?;
                     let label = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -3371,6 +3470,7 @@ mod tests {
         assert_eq!(tables.probe_dtz(&mut pos, &mut state), 2);
         assert_eq!(state, ProbeState::Ok);
 
+        drop(tables);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3621,7 +3721,74 @@ mod tests {
         assert_eq!(tables.probe_dtz(&mut free, &mut state), -3);
         assert_eq!(state, ProbeState::Ok);
 
+        drop(tables);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mapping_maps_table_file_and_releases_it_on_drop() {
+        let dir = crate::misc::test_directory("tb-mmap-test");
+        let path = dir.join("synthetic.atbw");
+
+        let len = 1024 * 1024 + 16;
+        let mut content = vec![0u8; len];
+        content[..4].copy_from_slice(&ATOMIC.magics[WDL]);
+        content[4096] = 0x5A;
+        content[len - 1] = 0xA5;
+        std::fs::write(&path, &content).unwrap();
+
+        let file = open_table_file(&path).unwrap();
+        let mapping = Mapping::new(file, &path, ATOMIC.magics[WDL]).unwrap();
+        assert_eq!(mapping.bytes().len(), len);
+        assert_eq!(&mapping.bytes()[..4], &ATOMIC.magics[WDL]);
+        assert_eq!(mapping.bytes()[4096], 0x5A);
+        assert_eq!(mapping.bytes()[len - 1], 0xA5);
+
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+
+            #[repr(C)]
+            #[derive(Default)]
+            struct MemoryBasicInformation {
+                base_address: *mut c_void,
+                allocation_base: *mut c_void,
+                allocation_protect: u32,
+                #[cfg(target_pointer_width = "64")]
+                partition_id: u16,
+                region_size: usize,
+                state: u32,
+                protect: u32,
+                type_: u32,
+            }
+
+            const MEM_MAPPED: u32 = 0x40000;
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn VirtualQuery(
+                    address: *const c_void,
+                    buffer: *mut MemoryBasicInformation,
+                    length: usize,
+                ) -> usize;
+            }
+
+            let mut info = MemoryBasicInformation::default();
+            // SAFETY: querying the mapped view we just created.
+            let written = unsafe {
+                VirtualQuery(
+                    mapping.ptr.as_ptr().cast(),
+                    &mut info,
+                    size_of::<MemoryBasicInformation>(),
+                )
+            };
+            assert_eq!(written, size_of::<MemoryBasicInformation>());
+            assert_eq!(info.type_, MEM_MAPPED);
+        }
+
+        drop(mapping);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

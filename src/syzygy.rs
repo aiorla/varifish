@@ -34,6 +34,7 @@ use crate::position::{Position, material_key_of};
 use crate::search::RootMove;
 use crate::types::*;
 use crate::variant::{Antichess, Atomic, Chess, Crazyhouse, ThreeCheck, Variant, VariantKind};
+use crate::varibases::Varibases;
 
 /// How a variant's tables are stored and indexed.
 pub struct SyzygyFormat {
@@ -608,7 +609,7 @@ fn fits(p: usize, count: u64, stride: u64, end: usize) -> bool {
 }
 
 /// Leaves the process, as Stockfish does on a file it cannot use.
-fn fail(message: &str) -> ! {
+pub(crate) fn fail(message: &str) -> ! {
     eprintln!("{message}");
     std::process::exit(1);
 }
@@ -634,7 +635,7 @@ fn open_table_file(path: &Path) -> std::io::Result<File> {
 }
 
 /// A table file mapped into memory, which it reads at first access only.
-struct Mapping {
+pub(crate) struct Mapping {
     ptr: std::ptr::NonNull<u8>,
     len: usize,
     #[cfg(windows)]
@@ -707,6 +708,17 @@ mod mmap {
 }
 
 impl Mapping {
+    /// Maps the file at `path`, whatever it holds. None if it cannot be read;
+    /// an empty file stops the engine.
+    pub(crate) fn open(path: &Path) -> Option<Mapping> {
+        let file = open_table_file(path).ok()?;
+        match usize::try_from(file.metadata().ok()?.len()) {
+            Ok(0) => fail(&format!("Corrupt tablebase file {}", path.display())),
+            Ok(len) => Some(Mapping::map(&file, len, path)),
+            Err(_) => fail(&format!("Could not mmap() {}", path.display())),
+        }
+    }
+
     /// Maps the file found at `path`, checking its size and its magic.
     /// None if it cannot be read; a corrupt file stops the engine.
     fn new(file: File, path: &Path, magic: [u8; 4]) -> Option<Mapping> {
@@ -817,7 +829,7 @@ impl Mapping {
         }
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: the mapping holds len readable bytes as long as it lives.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
@@ -1076,6 +1088,8 @@ pub struct Tables<V: Variant> {
     found_dtz_files: usize,
     found_wdl_files: usize,
     max_cardinality: i32,
+    /// Those of varibases, which the search asks first
+    varibases: Varibases,
     variant: PhantomData<V>,
 }
 
@@ -1110,6 +1124,7 @@ impl<V: Variant> Default for Tables<V> {
             found_dtz_files: 0,
             found_wdl_files: 0,
             max_cardinality: 0,
+            varibases: Varibases::default(),
             variant: PhantomData,
         }
     }
@@ -1203,12 +1218,14 @@ impl<V: Variant> Tables<V> {
     /// the tables mapped before.
     pub fn new(paths: &str) -> Tables<V> {
         let sep = if cfg!(windows) { ';' } else { ':' };
+        let paths: Vec<PathBuf> = paths
+            .split(sep)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .collect();
         let mut tables = Tables::<V> {
-            paths: paths
-                .split(sep)
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .collect(),
+            varibases: Varibases::new::<V>(&paths),
+            paths,
             ..Tables::default()
         };
 
@@ -1335,17 +1352,23 @@ impl<V: Variant> Tables<V> {
 
     /// What tables were found, unless no directory was given
     pub fn info(&self) -> Option<String> {
-        (!self.paths.is_empty()).then(|| {
-            format!(
-                "Found {} WDL and {} DTZ tablebase files (up to {}-man).",
-                self.found_wdl_files, self.found_dtz_files, self.max_cardinality
-            )
+        if self.paths.is_empty() {
+            return None;
+        }
+        let syzygy = format!(
+            "Found {} WDL and {} DTZ tablebase files (up to {}-man).",
+            self.found_wdl_files, self.found_dtz_files, self.max_cardinality
+        );
+        Some(match self.varibases.info() {
+            None => syzygy,
+            Some(info) if self.found_wdl_files + self.found_dtz_files == 0 => info,
+            Some(info) => format!("{syzygy} {info}"),
         })
     }
 
     /// The most pieces of the tables found
     pub fn max_cardinality(&self) -> i32 {
-        self.max_cardinality
+        self.max_cardinality.max(self.varibases.max_cardinality())
     }
 
     /// Opens a file among the directories of the tables.
@@ -1666,13 +1689,41 @@ impl<V: Variant> Tables<V> {
     ///  0 : draw
     ///  1 : win, but draw under 50-move rule
     ///  2 : win
+    ///
+    /// Varibases' tables are the quicker to probe. Without the 50-move rule, their
+    /// cursed wins are wins like any other.
     #[inline(never)]
-    pub fn probe_wdl(&self, pos: &mut Position<V>, result: &mut ProbeState) -> WdlScore {
+    pub fn probe_wdl(
+        &self,
+        pos: &mut Position<V>,
+        rule50: bool,
+        result: &mut ProbeState,
+    ) -> WdlScore {
         *result = ProbeState::Ok;
+        if let Some(wdl) = self.varibases.probe_wdl(pos, rule50) {
+            return wdl;
+        }
         if V::SYZYGY.captures_compulsory {
             return self.probe_antichess_wdl(pos, result);
         }
         self.search::<false>(pos, result)
+    }
+
+    /// The score of a position `ply` plies from the root by its distance to the
+    /// end of the game, and whether that stands: not if the 50-move rule may come
+    /// before, or if it is too far off for a mate score. None if no table of
+    /// varibases tells the distance.
+    pub fn probe_dtw(
+        &self,
+        pos: &mut Position<V>,
+        ply: i32,
+        rule50: bool,
+    ) -> Option<(Value, bool)> {
+        let value = self.varibases.probe_dtw(pos)?;
+        let plies = plies_to_mate(value);
+        let stands = value == VALUE_DRAW
+            || (ply + plies < MAX_PLY && !(rule50 && pos.rule50_count() + plies > 100));
+        Some((value - value.signum() * ply, stands))
     }
 
     fn probe_antichess_wdl(&self, pos: &mut Position<V>, result: &mut ProbeState) -> WdlScore {
@@ -2061,6 +2112,75 @@ impl<V: Variant> Tables<V> {
         if min_dtz == 0xFFFF { -1 } else { min_dtz }
     }
 
+    /// Use the distances of varibases' tables to rank root moves: the quickest
+    /// win first and the quickest loss last, with the mate as their score.
+    ///
+    /// None indicates that not all probes were successful. Otherwise tells
+    /// whether this settles the root, or the 50-move rule or a repetition may
+    /// yet make a draw of the best result. For such an open root the search has
+    /// to find what stands, so all its wins get one score, and all its losses.
+    fn root_probe_dtw(
+        &self,
+        pos: &mut Position<V>,
+        root_moves: &mut [RootMove],
+        rule50: bool,
+        open: bool,
+        time_abort: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        let mut scratch = V::Dirties::default();
+
+        // No position comes twice on the way to a mate. So one can only come for
+        // the third time if some position has been there twice since the last
+        // zeroing move.
+        let repeated = pos.has_repeated();
+        let (mut best_rank, mut best_value) = ((-VALUE_INFINITE, true), (-VALUE_INFINITE, true));
+
+        for m in root_moves.iter_mut() {
+            pos.make_move(m.pv[0], &mut scratch);
+            let told = if (rule50 && pos.is_draw(1)) || pos.is_repetition(1) {
+                Some((VALUE_DRAW, true))
+            } else {
+                self.probe_dtw(pos, 1, rule50)
+            };
+            // Whether the result would stand if the rule's count began here, as after a
+            // capture or pawn move it does. Of a win too long for the rule only an
+            // outcome tells.
+            let anew = self.varibases.probe_wdl(pos, rule50);
+            let anew = anew.map(|wdl| wdl % 2 == 0);
+            let begins = pos.rule50_count() == 0;
+            let repeated = repeated && !begins;
+            pos.undo_move(m.pv[0]);
+
+            if time_abort() {
+                return None;
+            }
+
+            let (value, stands) = told?;
+            let stands = value == VALUE_DRAW || (stands && !repeated);
+            // The more may make a draw of a result, the nearer it ranks to the draws.
+            // Equal ones go by their length.
+            let doubts = match anew {
+                _ if stands => 0,
+                Some(true) if begins => 1,
+                Some(true) => 2,
+                None => 3,
+                Some(false) => 4,
+            };
+            m.tb_rank = value.signum() * 2 * MAX_PLY * doubts - value;
+            m.tb_score = if open && anew == Some(true) {
+                -value.signum() * VALUE_TB
+            } else if stands {
+                -value
+            } else {
+                VALUE_DRAW - 2 * value.signum()
+            };
+            best_rank = best_rank.max((m.tb_rank, stands));
+            best_value = best_value.max((-value, stands));
+        }
+
+        Some(best_rank.1 && best_value.1)
+    }
+
     /// Use the DTZ tables to rank root moves.
     ///
     /// A return value false indicates that not all probes were successful.
@@ -2091,7 +2211,7 @@ impl<V: Variant> Tables<V> {
             // position
             let mut dtz = if pos.rule50_count() == 0 {
                 // In case of a zeroing move, dtz is one of -101/-1/0/1/101
-                let wdl = -self.probe_wdl(pos, &mut result);
+                let wdl = -self.probe_wdl(pos, rule50, &mut result);
                 dtz_before_zeroing(wdl)
             } else if (rule50 && pos.is_draw(1)) || pos.is_repetition(1) {
                 // In case a root move leads to a draw by repetition or 50-move
@@ -2175,7 +2295,7 @@ impl<V: Variant> Tables<V> {
             let mut wdl = if (rule50 && pos.is_draw(1)) || pos.is_repetition(1) {
                 WDL_DRAW
             } else {
-                -self.probe_wdl(pos, &mut result)
+                -self.probe_wdl(pos, rule50, &mut result)
             };
 
             pos.undo_move(m.pv[0]);
@@ -2220,8 +2340,8 @@ impl<V: Variant> Tables<V> {
 
         // Tables with fewer pieces than SyzygyProbeLimit are searched with
         // probeDepth == DEPTH_ZERO
-        if config.cardinality > self.max_cardinality {
-            config.cardinality = self.max_cardinality;
+        if config.cardinality > self.max_cardinality() {
+            config.cardinality = self.max_cardinality();
             config.probe_depth = 0;
         }
 
@@ -2229,15 +2349,23 @@ impl<V: Variant> Tables<V> {
             // Use DTZ to rank the moves if checkmate is the only zeroing move
             let rank_dtz = rank_dtz || pos.dtz_is_dtm();
 
-            // Rank moves using DTZ tables, bail out if time_abort flags
+            // Rank moves by their distance to the end of the game, or using DTZ
+            // tables if a draw may come before. Bail out if time_abort flags
             // zeitnot
-            config.root_in_tb =
-                self.root_probe(pos, root_moves, options.rule50, rank_dtz, time_abort);
+            let rule50 = options.rule50;
+            let settled = self.root_probe_dtw(pos, root_moves, rule50, false, time_abort);
+            config.root_in_tb = settled == Some(true)
+                || self.root_probe(pos, root_moves, rule50, rank_dtz, time_abort);
 
             if !config.root_in_tb && !time_abort() {
-                // DTZ tables are missing; try to rank moves using WDL tables
+                // DTZ tables are missing; try to rank moves by distance all the
+                // same, or using WDL tables
                 dtz_available = false;
-                config.root_in_tb = self.root_probe_wdl(pos, root_moves, options.rule50);
+                config.root_in_tb = settled.is_some()
+                    && self
+                        .root_probe_dtw(pos, root_moves, rule50, true, time_abort)
+                        .is_some()
+                    || self.root_probe_wdl(pos, root_moves, rule50);
             }
         }
 
@@ -3465,7 +3593,7 @@ mod tests {
         let mut pos =
             Position::<Antichess>::from_fen("7k/8/8/8/8/8/8/K7 w - - 0 1", false).unwrap();
         let mut state = ProbeState::Ok;
-        assert_eq!(tables.probe_wdl(&mut pos, &mut state), WDL_WIN);
+        assert_eq!(tables.probe_wdl(&mut pos, true, &mut state), WDL_WIN);
         assert_eq!(state, ProbeState::Ok);
         assert_eq!(tables.probe_dtz(&mut pos, &mut state), 2);
         assert_eq!(state, ProbeState::Ok);

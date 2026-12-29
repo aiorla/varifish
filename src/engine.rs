@@ -513,12 +513,16 @@ impl Engine {
             let mut p = Position::<V>::from_fen(&pos.fen(), pos.is_chess960())
                 .expect("the position's FEN sets it again");
             let (mut s1, mut s2) = (ProbeState::Ok, ProbeState::Ok);
-            let wdl = tables.probe_wdl(&mut p, &mut s1);
+            let wdl = tables.probe_wdl(&mut p, true, &mut s1);
             let dtz = tables.probe_dtz(&mut p, &mut s2);
             s += &format!(
                 "\nTablebases WDL: {wdl:>4} ({})\nTablebases DTZ: {dtz:>4} ({})",
                 s1 as i32, s2 as i32
             );
+            if let Some((value, _)) = tables.probe_dtw(&mut p, 0, false) {
+                let dtw = value.signum() * plies_to_mate(value);
+                s += &format!("\nTablebases DTW: {dtw:>4} (1)");
+            }
         }
         s
     }

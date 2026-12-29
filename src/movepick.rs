@@ -634,6 +634,8 @@ impl<'a> MovePicker<'a> {
         };
         let ch = [shared.continuation(0); 6];
 
+        // Without quiet moves, the ply only tells `score` that this is not
+        // the root, where it keeps Atomic's equivalent promotions.
         MovePicker::with(stage, Stage::Probcut, ttm, 0, th, ch, 1)
     }
 
@@ -765,7 +767,13 @@ impl<'a> MovePicker<'a> {
             let pc = pos.moved_piece(m);
             let pt = pc.type_of();
             let captured_piece = pos.piece_on(to);
+
+            // In Atomic the four promotions by capture on the same squares
+            // explode into one position. The root keeps them apart, for
+            // `searchmoves` and MultiPV. Below it only the queen's is picked,
+            // or none if the hash move, picked before, is any of the four.
             if V::ATOMIC
+                && T != QUIETS
                 && self.ply > 0
                 && m.type_of() == PROMOTION
                 && captured_piece.is_some()
@@ -1020,7 +1028,7 @@ impl<'a> MovePicker<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::uci::move_to_uci;
+    use crate::uci::{move_to_uci, to_move};
     use crate::variant::{Atomic, Chess};
 
     #[test]
@@ -1038,6 +1046,61 @@ mod tests {
         let pos = Position::<Chess>::from_fen(fen, false).unwrap();
         let mut mp = MovePicker::new(&pos, Move::none(), DEPTH_QS, ch, 0);
         assert_eq!(move_to_uci(mp.next_move(&pos, &h, &shared), false), "g2b7");
+    }
+
+    #[test]
+    fn atomic_picks_one_of_four_equivalent_promotions_below_the_root() {
+        let shared = SharedHistories::new(1);
+        let h = WorkerHistories::new();
+        let ch = [shared.continuation(0); 6];
+        let promotions = |pos: &Position<Atomic>, mut mp: MovePicker| {
+            let next = || Some(mp.next_move(pos, &h, &shared)).filter(|&m| m != Move::none());
+            let mut names: Vec<String> = std::iter::from_fn(next)
+                .filter(|m| m.type_of() == PROMOTION)
+                .map(|m| move_to_uci(m, false))
+                .collect();
+            names.sort();
+            names
+        };
+
+        // The pawn can take on d8 or f8, or promote on e8.
+        let fen = "3r1n2/4P3/8/8/8/8/1k6/6K1 w - - 0 1";
+        let mut pos = Position::<Atomic>::from_fen(fen, false).unwrap();
+        // Here it answers a check by taking on d8 or by blocking on e8.
+        let evasion_fen = "3r3K/4P3/8/8/8/8/k7/8 w - - 0 1";
+        let evasion = Position::<Atomic>::from_fen(evasion_fen, false).unwrap();
+        assert!(evasion.in_check());
+
+        let mut reached = Vec::new();
+        for hash in ["", "e7d8b", "e7d8n", "e7d8q", "e7d8r"] {
+            let ttm = to_move(&pos, hash);
+            let d8 = if hash.is_empty() { "e7d8q" } else { hash };
+
+            let captures = [d8, "e7e8q", "e7f8q"];
+            let mp = MovePicker::new_probcut(&pos, ttm, 0, &shared);
+            assert_eq!(promotions(&pos, mp), captures);
+            let mp = MovePicker::new(&pos, ttm, DEPTH_QS, ch, 1);
+            assert_eq!(promotions(&pos, mp), captures);
+
+            // Promotions without a capture leave different pieces.
+            let all = [d8, "e7e8b", "e7e8n", "e7e8q", "e7e8r", "e7f8q"];
+            let mp = MovePicker::new(&pos, ttm, 4, ch, 1);
+            assert_eq!(promotions(&pos, mp), all);
+            let mp = MovePicker::new(&evasion, ttm, 4, ch, 1);
+            assert_eq!(promotions(&evasion, mp), all[..5]);
+
+            // The root keeps every move.
+            let mp = MovePicker::new(&pos, ttm, 4, ch, 0);
+            assert_eq!(promotions(&pos, mp).len(), 12);
+
+            if ttm != Move::none() {
+                pos.make_move(ttm, &mut Default::default());
+                reached.push((pos.key(), pos.fen()));
+                pos.undo_move(ttm);
+            }
+        }
+        reached.dedup();
+        assert_eq!(reached.len(), 1, "{reached:?}");
     }
 
     #[test]

@@ -474,6 +474,22 @@ impl<'a> IStream<'a> {
         std::str::from_utf8(&self.bytes[start..self.pos]).ok()
     }
 
+    /// `std::getline(ss >> std::ws, line)` without the blanks that end the
+    /// line: the rest of a command, such as a path, which can contain spaces.
+    pub fn rest_of_line(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        if !self.sentry(false) {
+            return None;
+        }
+        let start = self.pos;
+        self.pos = self.bytes.len();
+        self.eof = true;
+        // Only ASCII characters were read before it, so it starts on a
+        // character boundary.
+        let line = std::str::from_utf8(&self.bytes[start..]).ok()?;
+        Some(line.trim_end_matches([' ', '\t', '\r']))
+    }
+
     /// The sign and the decimal digits of a number, as `num_get` reads them,
     /// with the magnitude saturated beyond u64::MAX; None when no digits
     /// follow, after which the stream fails.

@@ -330,6 +330,7 @@ pub struct Stack {
     cutoff_cnt: i32,
     reduction: i32,
     prior_nmp_fail_high: i32,
+    eval_record: Value,
 }
 
 /// The stack, from seven entries before the root, which the continuation
@@ -510,8 +511,8 @@ impl RootMove {
         pos.make_move(self.pv[0], scratch);
 
         if !pos.is_draw(1) {
-            let (tt_hit, tt_data, _) = tt.probe(pos.key());
-            if tt_hit && tt_data.mv != Move::none() && pos.legal(tt_data.mv) {
+            let (_, tt_data, _) = tt.probe(pos.key());
+            if tt_data.mv != Move::none() && pos.legal(tt_data.mv) {
                 self.pv.push(tt_data.mv);
             }
         }
@@ -572,11 +573,20 @@ fn recover_aborted_multipv(moves: &mut [RootMove], pv_idx: usize) {
 }
 
 /// Keep the best tablebase rank unless search proved a mate. A loss on
-/// the first line of an interrupted iteration may still be overturned.
-fn promote_best_tb_move(moves: &mut [RootMove], pv_idx: usize, stopped: bool) {
+/// the first line of an interrupted iteration may still be overturned. In an
+/// open root a draw may come before what the ranks tell, so there any win that
+/// search found counts too, and a lost side's draw.
+fn promote_best_tb_move(moves: &mut [RootMove], pv_idx: usize, stopped: bool, open: bool) {
     let first = &moves[0];
+    let found = if first.tb_score > VALUE_DRAW {
+        is_win(first.score)
+    } else {
+        first.score >= VALUE_DRAW - 1
+    };
     if !first.is_inexact()
-        && (is_mate(first.score) || (is_mated(first.score) && (pv_idx != 0 || !stopped)))
+        && (is_mate(first.score)
+            || (is_mated(first.score) && (pv_idx != 0 || !stopped))
+            || (open && found))
     {
         return;
     }
@@ -965,7 +975,7 @@ impl<V: Variant> SearchManager<V> {
         // When using nodes, ensure checking rate is not lower than 0.1% of
         // nodes
         self.calls_cnt = if limits.nodes != 0 {
-            ((limits.nodes / 1024) as i32).min(512)
+            (limits.nodes / 1024).min(512) as i32
         } else {
             512
         };
@@ -1052,6 +1062,17 @@ impl<V: Variant> SearchManager<V> {
                     &self.updates,
                     &sh.stop,
                 );
+            } else if (V::ATOMIC || V::ANTICHESS)
+                && is_mate_or_mated(v)
+                && !use_previous_score
+                && (!rm.is_inexact() || is_tb_score)
+            {
+                // The table's mate comes with its own line.
+                if is_tb_score {
+                    rm.pv.truncate(1);
+                }
+                let time_abort = extension_time_abort::<V>(options, limits, multi_pv, &sh.stop);
+                extend_mate_pv(V::tables(&sh.tablebases), pos, &mut rm.pv, v, &time_abort);
             }
 
             let pv_moves = if use_previous_score {
@@ -1108,6 +1129,65 @@ impl<V: Variant> SearchManager<V> {
     }
 }
 
+/// When to stop extending a PV with the tables: not to use more than
+/// moveOverhead / 2 ms, if time management is active. Under 'nodestime' the
+/// pos.do_move() calls come for free. As Atomic-Stockfish, Atomic also keeps
+/// to it once an infinite search is stopped: the GUI then waits for bestmove,
+/// and the probes can take seconds on cold tables.
+fn extension_time_abort<V: Variant>(
+    options: &SearchOptions,
+    limits: &LimitsType,
+    multi_pv: usize,
+    stop: &AtomicBool,
+) -> impl Fn() -> bool {
+    let t_start = Instant::now();
+    move || {
+        limits.npmsec == 0
+            && (limits.use_time_management()
+                || ((V::ATOMIC || V::ANTICHESS) && limits.infinite != 0 && stop.load(Relaxed)))
+            && 2.0 * multi_pv as f64 * t_start.elapsed().as_secs_f64() * 1000.0
+                >= f64::from(options.move_overhead)
+    }
+}
+
+/// Plays a mating line on to its end by the distances of varibases' tables. A
+/// search ends the line where they tell it the mate.
+fn extend_mate_pv<V: Variant>(
+    tables: &Tables<V>,
+    pos: &mut Position<V>,
+    pv: &mut Vec<Move>,
+    v: Value,
+    time_abort: &dyn Fn() -> bool,
+) {
+    let plies = plies_to_mate(v) as usize;
+    let mut scratch = V::Dirties::default();
+    for &m in pv.iter() {
+        pos.make_move(m, &mut scratch);
+    }
+
+    while pv.len() < plies && !time_abort() {
+        // Every position on the line has the same mate ahead.
+        let ply = pv.len() as i32 + 1;
+        let mate = Some(if ply % 2 == 0 { v } else { -v });
+        let moves = MoveList::new::<ALL>(pos);
+        let next = moves.iter().copied().find(|&m| {
+            pos.make_move(m, &mut scratch);
+            let told = tables.probe_dtw(pos, ply, false);
+            pos.undo_move(m);
+            told.map(|(value, _)| value) == mate
+        });
+        let Some(m) = next else {
+            break;
+        };
+        pos.make_move(m, &mut scratch);
+        pv.push(m);
+    }
+
+    for &m in pv.iter().rev() {
+        pos.undo_move(m);
+    }
+}
+
 /// Used to correct and extend PVs for moves that have a TB (but not a mate)
 /// score. Keeps the search based PV for as long as it is verified to
 /// maintain the game outcome, truncates afterwards. Finally, extends to mate
@@ -1124,22 +1204,8 @@ fn syzygy_extend_pv<V: Variant>(
     updates: &UpdateContext,
     stop: &AtomicBool,
 ) {
-    let t_start = Instant::now();
-    let move_overhead = options.move_overhead;
     let rule50 = options.syzygy.rule50;
-
-    // Do not use more than moveOverhead / 2 ms, if time management is
-    // active. Under 'nodestime' the pos.do_move() calls come for free. As
-    // Atomic-Stockfish, Atomic also keeps to it once an infinite search is
-    // stopped: the GUI then waits for bestmove, and the DTZ probes can take
-    // seconds on cold tables.
-    let time_abort = || {
-        limits.npmsec == 0
-            && (limits.use_time_management()
-                || ((V::ATOMIC || V::ANTICHESS) && limits.infinite != 0 && stop.load(Relaxed)))
-            && 2.0 * multi_pv as f64 * t_start.elapsed().as_secs_f64() * 1000.0
-                >= f64::from(move_overhead)
-    };
+    let time_abort = extension_time_abort::<V>(options, limits, multi_pv, stop);
 
     if time_abort() {
         return;
@@ -1527,12 +1593,28 @@ impl<V: Variant> Worker<V> {
             return;
         }
 
-        // Main thread starts non-main threads, and begins own search
-        for helper in &self.main_manager().helpers {
-            let sh = Arc::clone(sh);
-            helper.run_job(Box::new(move |worker| worker.start_searching(&sh)));
-        }
-        let mut uci_pv_sent = self.iterative_deepening(sh, pos);
+        let skill = Skill::new(
+            self.options.skill_level,
+            if self.options.limit_strength {
+                self.options.uci_elo
+            } else {
+                0
+            },
+        );
+
+        // Only a table's distances rank root moves by mates. They leave nothing
+        // to search.
+        let solved = self.tb_config.root_in_tb && is_mate_or_mated(self.root_moves[0].tb_score);
+        let mut uci_pv_sent = if solved && !skill.enabled() {
+            self.report_solved(sh, pos)
+        } else {
+            // Main thread starts non-main threads, and begins own search
+            for helper in &self.main_manager().helpers {
+                let sh = Arc::clone(sh);
+                helper.run_job(Box::new(move |worker| worker.start_searching(&sh)));
+            }
+            self.iterative_deepening(sh, pos)
+        };
 
         // When we reach the maximum depth, we can arrive here without a
         // raise of stop. However, if we are pondering or in an infinite
@@ -1564,16 +1646,7 @@ impl<V: Variant> Worker<V> {
                 .advance_nodes_time((nodes as i64).wrapping_sub(inc));
         }
 
-        let skill = Skill::new(
-            self.options.skill_level,
-            if self.options.limit_strength {
-                self.options.uci_elo
-            } else {
-                0
-            },
-        );
-
-        let best_thread = if self.limits.depth == 0 && !skill.enabled() {
+        let best_thread = if self.limits.depth == 0 && !skill.enabled() && !solved {
             self.get_best_thread()
         } else {
             0
@@ -1620,6 +1693,20 @@ impl<V: Variant> Worker<V> {
             );
         }
         self.manager = Some(manager);
+    }
+
+    /// Reports the root moves with the mates that the tables tell, as deep as
+    /// the best is long.
+    fn report_solved(&mut self, sh: &SharedState, pos: &mut Position<V>) -> bool {
+        self.root_depth = plies_to_mate(self.root_moves[0].tb_score);
+        for rm in &mut self.root_moves {
+            rm.score = rm.tb_score;
+            rm.uci_score = rm.tb_score;
+            rm.average_score = rm.tb_score;
+            rm.sel_depth = self.root_depth;
+        }
+        self.output_pv(sh, pos, self.root_depth);
+        true
     }
 
     /// Pointer to the search manager, only allowed to be called by the main
@@ -1834,7 +1921,8 @@ impl<V: Variant> Worker<V> {
                 if self.tb_config.root_in_tb && is_decisive(self.root_moves[0].tb_score) {
                     let stopped = sh.stop.load(Relaxed);
                     if pv_idx + 1 == multi_pv || stopped {
-                        promote_best_tb_move(&mut self.root_moves, pv_idx, stopped);
+                        let open = !self.tb_config.dtz_ranked;
+                        promote_best_tb_move(&mut self.root_moves, pv_idx, stopped, open);
                     }
                 }
 
@@ -2375,6 +2463,7 @@ impl<V: Variant> Worker<V> {
         self.stack[ss].stat_score = 0;
         self.stack[ss + 2].cutoff_cnt = 0;
         self.stack[ss + 1].prior_nmp_fail_high = 0;
+        self.stack[ss].eval_record = VALUE_NONE;
 
         let correction_value = self.correction_value(sh, pos, ss);
 
@@ -2423,7 +2512,7 @@ impl<V: Variant> Worker<V> {
             eval = self.stack[ss].static_eval;
             unadjusted_static_eval = eval;
         } else {
-            unadjusted_static_eval = if tt_hit && is_valid(tt_data.eval) {
+            unadjusted_static_eval = if is_valid(tt_data.eval) {
                 tt_data.eval
             } else {
                 self.evaluate(sh, pos)
@@ -2466,6 +2555,24 @@ impl<V: Variant> Worker<V> {
             }
             if prior_reduction >= 2 && depth >= 2 && diff > 166 {
                 depth -= 1;
+            }
+
+            // A reduced move whose static evaluation gain beats that of every
+            // reduced sibling before it gets one ply back. The moves of a
+            // singular search leave no record for the main move loop.
+            if prior_reduction >= 1
+                && !self.stack[ss].in_check
+                && !self.stack[ss - 1].in_check
+                && self.stack[ss - 1].excluded_move == Move::none()
+            {
+                let gain = -diff;
+                let record = self.stack[ss - 1].eval_record;
+                if !is_valid(record) {
+                    self.stack[ss - 1].eval_record = gain;
+                } else if gain > record {
+                    self.stack[ss - 1].eval_record = gain;
+                    depth += 1;
+                }
             }
         }
 
@@ -2555,13 +2662,15 @@ impl<V: Variant> Worker<V> {
             && can_probe_tablebase(pos, depth, &self.tb_config)
         {
             let mut err = ProbeState::Ok;
-            let wdl = V::tables(&sh.tablebases).probe_wdl(pos, &mut err);
+            let rule50 = self.tb_config.use_rule50;
+            let tables = V::tables(&sh.tablebases);
+            let wdl = tables.probe_wdl(pos, rule50, &mut err);
             if let Some(manager) = self.manager.as_deref_mut() {
                 manager.calls_cnt = 0;
             }
             if err != ProbeState::Fail {
                 increment(&self.counters.tb_hits);
-                let (value, bound) = tablebase_score(wdl, ply, self.tb_config.use_rule50);
+                let (value, bound) = tablebase_score(wdl, ply, rule50);
                 if bound == BOUND_EXACT
                     || (if bound == BOUND_LOWER {
                         value >= beta
@@ -2580,6 +2689,22 @@ impl<V: Variant> Worker<V> {
                         sh.tt.generation(),
                     );
                     return value;
+                }
+                // A distance settles what the outcome leaves open.
+                if (V::ATOMIC || V::ANTICHESS)
+                    && let Some((mate, true)) = tables.probe_dtw(pos, ply, rule50)
+                {
+                    tt_writer.write(
+                        pos_key,
+                        value_to_tt(mate, ply),
+                        self.stack[ss].tt_pv,
+                        BOUND_EXACT,
+                        (MAX_PLY - 1).min(depth + 6),
+                        Move::none(),
+                        VALUE_NONE,
+                        sh.tt.generation(),
+                    );
+                    return mate;
                 }
                 if pv_node {
                     if bound == BOUND_LOWER {
@@ -2693,10 +2818,10 @@ impl<V: Variant> Worker<V> {
                         return null_value;
                     }
                 }
-                // If the null move search only just failed low, a real move is
-                // likely to hold beta, so search the rest of the node one ply
-                // shallower.
-                else if null_value < beta && null_value >= beta - 57 && depth >= 2 {
+                // If the null move search only just failed low, or found a win
+                // that it has not proven, a real move is likely to hold beta,
+                // so search the rest of the node one ply shallower.
+                else if null_value >= beta - 57 && depth >= 2 {
                     depth -= 1;
                 }
             }
@@ -3689,16 +3814,14 @@ impl<V: Variant> Worker<V> {
         } else {
             let correction_value = self.correction_value(sh, pos, ss);
 
-            unadjusted_static_eval = if tt_hit && is_valid(tt_data.eval) {
+            unadjusted_static_eval = if is_valid(tt_data.eval) {
                 tt_data.eval
             } else {
                 self.evaluate(sh, pos)
             };
             let eval = to_corrected_static_eval(unadjusted_static_eval, correction_value);
             self.stack[ss].static_eval = eval;
-            best_value = if tt_hit
-                && supports_eval_adjustment(&tt_data, eval)
-                && !is_decisive(tt_data.value)
+            best_value = if supports_eval_adjustment(&tt_data, eval) && !is_decisive(tt_data.value)
             {
                 tt_data.value
             } else {
@@ -4255,6 +4378,21 @@ mod tests {
     }
 
     #[test]
+    fn node_limits_set_the_nodes_between_checks() {
+        let sh = SharedState::new(Networks::default());
+        let mut manager = SearchManager::<crate::variant::Chess>::new(vec![], vec![]);
+        // 3e12 / 1024 does not fit in an i32.
+        for (nodes, calls) in [(0, 512), (5_000, 4), (3_000_000_000_000, 512)] {
+            let limits = LimitsType {
+                nodes,
+                ..LimitsType::default()
+            };
+            manager.check_time_now(&limits, &sh);
+            assert_eq!(manager.calls_cnt, calls, "{nodes}");
+        }
+    }
+
+    #[test]
     fn lmr_history_matches_signed_division_at_every_quotient_boundary() {
         for depth in 1..=17 {
             let d = depth.min(16);
@@ -4317,20 +4455,44 @@ mod tests {
         }
         moves[0].tb_rank = 10;
         moves[0].score = mate_in(5);
-        promote_best_tb_move(&mut moves, 0, true);
+        promote_best_tb_move(&mut moves, 0, true, false);
         assert_eq!(moves[0].pv, [Move(1)]);
 
         // A bound cannot override DTZ. The first move of the two tied
         // alternatives is unsearched, so report only the table score.
         moves[0].inexact_lower = true;
         moves[1].inexact_upper = true;
-        promote_best_tb_move(&mut moves, 0, true);
+        promote_best_tb_move(&mut moves, 0, true, false);
         assert_eq!(
             moves.each_ref().map(|m| m.pv[0]),
             [Move(2), Move(1), Move(3)]
         );
         assert_eq!((moves[0].score, moves[0].uci_score), (VALUE_TB, VALUE_TB));
         assert!(!moves[0].is_inexact());
+    }
+
+    /// Where a draw may come before what the ranks tell, any win that search found
+    /// counts, and the lost side's draw.
+    #[test]
+    fn open_roots_keep_what_search_found() {
+        for (tb_score, score, found) in [
+            (VALUE_TB, VALUE_TB - 3, true),
+            (VALUE_TB, 500, false),
+            (-VALUE_TB, VALUE_DRAW - 1, true),
+            (-VALUE_TB, -500, false),
+        ] {
+            for open in [false, true] {
+                let mut moves = [Move(1), Move(2)].map(RootMove::new);
+                for mv in &mut moves {
+                    mv.tb_score = tb_score;
+                }
+                moves[1].tb_rank = 1;
+                moves[0].score = score;
+                promote_best_tb_move(&mut moves, 0, false, open);
+                let first = if open && found { Move(1) } else { Move(2) };
+                assert_eq!(moves[0].pv, [first], "{tb_score} {score} {open}");
+            }
+        }
     }
 
     #[test]
@@ -4344,17 +4506,17 @@ mod tests {
         moves[1].tb_score = -VALUE_TB;
         moves[0].score = mated_in(22);
         moves[1].score = mated_in(14);
-        promote_best_tb_move(&mut moves, 0, false);
+        promote_best_tb_move(&mut moves, 0, false, false);
         assert_eq!(moves[0].pv, [Move(1)]);
-        promote_best_tb_move(&mut moves, 1, true);
+        promote_best_tb_move(&mut moves, 1, true, false);
         assert_eq!(moves[0].pv, [Move(1)]);
         moves[0].score = -VALUE_TB;
-        promote_best_tb_move(&mut moves, 1, false);
+        promote_best_tb_move(&mut moves, 1, false, false);
         assert_eq!(moves[0].pv, [Move(1)]);
 
         // At a stop on the first line neither loss is established.
         moves[0].score = mated_in(22);
-        promote_best_tb_move(&mut moves, 0, true);
+        promote_best_tb_move(&mut moves, 0, true, false);
         assert_eq!(moves[0].pv, [Move(2)]);
         assert_eq!((moves[0].score, moves[0].uci_score), (-VALUE_TB, -VALUE_TB));
     }

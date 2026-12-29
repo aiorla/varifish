@@ -28,7 +28,7 @@ pub use crate::nnue::feature_transformer::{PSQ_DIMENSIONS, THREAT_AND_PP_DIMENSI
 /// The network varifish's Atomic evaluates with by default, its own, in
 /// Stockfish's design, which is not embedded; named `atomic-` and the start
 /// of its SHA-256, as Stockfish names its networks
-pub const EVAL_FILE_DEFAULT_NAME: &str = "atomic-a3e16ec61fc6.nnue";
+pub const EVAL_FILE_DEFAULT_NAME: &str = "atomic-73d9477660ed.nnue";
 
 /// What sets the features of Atomic's networks apart from chess's: "Atom"
 pub const ATOMIC_HASH: u32 = 0x4174_6F6D;

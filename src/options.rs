@@ -156,7 +156,7 @@ impl OptionsMap {
     pub fn setoption(&mut self, is: &mut IStream) -> Result<Option<&str>, String> {
         is.token(); // "name"
 
-        // The name and the value can contain spaces.
+        // The name can contain spaces.
         let mut name = String::new();
         while let Some(token) = is.token() {
             if token == "value" {
@@ -168,18 +168,13 @@ impl OptionsMap {
             name += token;
         }
 
-        let mut value = String::new();
-        while let Some(token) = is.token() {
-            if !value.is_empty() {
-                value.push(' ');
-            }
-            value += token;
-        }
+        // So can the value, where they are significant in paths.
+        let value = is.rest_of_line().unwrap_or("");
 
         match self.find(&name) {
             Some(i) => {
                 let (name, option) = &mut self.options[i];
-                Ok(option.set(&value).then_some(name.as_str()))
+                Ok(option.set(value).then_some(name.as_str()))
             }
             None => Err(format!("No such option: {name}")),
         }
@@ -258,6 +253,24 @@ mod tests {
             options.setoption(&mut is),
             Err("No such option: Threads".to_string())
         );
+    }
+
+    #[test]
+    fn values_keep_the_spaces_inside_them() {
+        let mut options = OptionsMap::default();
+        options.add("SyzygyPath", UciOption::string("tables"));
+        for (command, value) in [
+            (
+                "name SyzygyPath value  my  tables/á  6 \t\r",
+                "my  tables/á  6",
+            ),
+            ("name SyzygyPath value  ", ""),
+            ("name SyzygyPath", ""),
+        ] {
+            let mut is = IStream::new(command);
+            assert_eq!(options.setoption(&mut is), Ok(Some("SyzygyPath")));
+            assert_eq!(options.get("SyzygyPath").as_str(), value, "{command}");
+        }
     }
 
     #[test]

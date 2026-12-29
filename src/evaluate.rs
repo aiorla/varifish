@@ -26,9 +26,9 @@ use crate::uci::to_cp;
 use crate::variant::Variant;
 
 /// The network varifish's chess evaluates with by default, Stockfish's
-/// nn-f12a5c2e781c.nnue, unchanged and not embedded; named `chess-` and the
+/// nn-c4ea7c94357a.nnue, unchanged and not embedded; named `chess-` and the
 /// start of its SHA-256, as the other variants' networks are
-pub const EVAL_FILE_DEFAULT_NAME: &str = "chess-f12a5c2e781c.nnue";
+pub const EVAL_FILE_DEFAULT_NAME: &str = "chess-c4ea7c94357a.nnue";
 
 /// The evaluation of a position not in check, from the side to move's
 /// point of view, whose state the stack's latest state holds.

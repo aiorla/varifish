@@ -148,6 +148,11 @@ pub const fn mated_in(ply: i32) -> Value {
     -VALUE_MATE + ply
 }
 
+/// The plies to the mate of such a score
+pub const fn plies_to_mate(value: Value) -> i32 {
+    VALUE_MATE - value.abs()
+}
+
 // These values identify the material uniquely through non_pawn_material().
 pub const PAWN_VALUE: Value = 208;
 pub const KNIGHT_VALUE: Value = 781;

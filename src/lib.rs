@@ -27,5 +27,6 @@ pub mod tune;
 pub mod types;
 pub mod uci;
 pub mod variant;
+pub mod varibases;
 
 pub use entry::main;

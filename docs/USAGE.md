@@ -40,7 +40,7 @@ varifish uses Stockfish’s UCI commands. These are the main options.
 | `UCI_Chess960` | `false` | Plays Chess960 (X-FEN / Shredder-FEN castling rights and king-to-rook castling moves). |
 | `UCI_ShowWDL` | `false` | Reports win, draw and loss chances in search output (chess and Atomic). |
 | `EvalFile` | empty | Path to a network file. Leave empty to use the game’s default network beside the program. |
-| `SyzygyPath` | empty | Syzygy tablebases: `.rtbw`/`.rtbz` for chess (up to 7 pieces), `.atbw`/`.atbz` for Atomic and `.gtbw`/`.stbw`/`.gtbz`/`.stbz` for Antichess (up to 6 pieces, which [Lichess offers](https://tablebase.lichess.ovh/tables/)); none for Three-check or Crazyhouse. |
+| `SyzygyPath` | empty | Folders of endgame tables, separated by `:` (`;` on Windows). Syzygy tablebases: `.rtbw`/`.rtbz` for chess (up to 7 pieces), `.atbw`/`.atbz` for Atomic and `.gtbw`/`.stbw`/`.gtbz`/`.stbz` for Antichess (up to 6 pieces, which [Lichess offers](https://tablebase.lichess.ovh/tables/)). [Varibases tables](#varibases-tables) for Atomic and Antichess. None for Three-check or Crazyhouse. |
 | `Syzygy50MoveRule` | `true` | Apply the 50-move rule to tablebase scores. Repetitions can still draw with this option off. |
 | `nodestime` | 0 | A positive value sets the number of nodes per millisecond for clocks, increments and `movetime`. A `go nodes` limit is already in nodes. |
 
@@ -58,13 +58,42 @@ decides which move to play. Draws stay grouped by rank.
 You can also pass a single command on the command line. For example,
 `./varifish bench` runs the benchmark with the chess network beside the program.
 
+## Varibases tables
+
+For Atomic and Antichess varifish also reads the tables of
+[varibases](https://github.com/aiorla/varibases). Each ending has two files.
+Either kind works alone, together with the other or beside Syzygy's.
+
+- `KRPvK.atomic.dtw.vbt` tells in how many moves a side wins. When the root
+  position is in these tables, varifish shows the shortest win or the longest
+  defense at once, with the whole line. A search that reaches them gets an
+  exact mate score.
+- `KRPvK.atomic.wdl.vbt` only tells who wins, by the 50-move rule. A lookup
+  takes about half as long as in Syzygy's WDL tables, so the search asks these
+  first.
+
+The moves to a win leave out the 50-move rule. When it could turn the win into
+a draw, varifish goes by Syzygy's DTZ tables. Without those it searches for a
+win that stands and only reports a mate that it proves. If it finds none, it
+plays the quickest win of the tables.
+
+varibases has [both to download](https://github.com/aiorla/varibases#download) for
+all endings of up to five pieces, and can make them. Its script gets the 284 MB
+that tell who wins in Atomic:
+
+```sh
+sh varibases/download.sh atomic tables wdl 5
+```
+
+Then add the folder `tables` to `SyzygyPath`.
+
 ## Building from source
 
 With `make`, `curl` and [Rust](https://rustup.rs):
 
 ```sh
 make build chess-net
-printf 'setoption name EvalFile value nets/chess-f12a5c2e781c.nnue\nbench\nquit\n' | ./varifish
+printf 'setoption name EvalFile value nets/chess-c4ea7c94357a.nnue\nbench\nquit\n' | ./varifish
 ```
 
 `make build` builds for this computer. `make chess-net` downloads the chess
@@ -76,7 +105,7 @@ and replace any damaged ones.
 `EVALFILE` embeds a network and `EXE` sets where to put the binary:
 
 ```sh
-make EXE=/path/to/varifish-atomic EVALFILE=nets/atomic-a3e16ec61fc6.nnue
+make EXE=/path/to/varifish-atomic EVALFILE=nets/atomic-73d9477660ed.nnue
 ```
 
 This build starts in the network's variant, here Atomic, and needs no
@@ -104,8 +133,8 @@ and its workers. The output directory defaults to `web/dist`.
 rustup target add wasm32-wasip1-threads
 make net
 web/build.sh \
-    --network chess=nets/chess-f12a5c2e781c.nnue \
-    --network atomic=nets/atomic-a3e16ec61fc6.nnue \
+    --network chess=nets/chess-c4ea7c94357a.nnue \
+    --network atomic=nets/atomic-73d9477660ed.nnue \
     --network 3check=nets/3check-ae396b7e8123.nnue \
     --network crazyhouse=nets/crazyhouse-b39a7a9b9831.nnue \
     --network antichess=nets/antichess-f0223e0d8dbd.nnue

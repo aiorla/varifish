@@ -5,7 +5,7 @@
 //     import { start, relaxedSimd } from './varifish.js';
 //     const engine = await start({
 //       wasm: relaxedSimd() ? 'varifish-wasm32-relaxed-simd.wasm' : 'varifish-wasm32.wasm',
-//       files: { 'atomic-a3e16ec61fc6.nnue': await (await fetch(url)).arrayBuffer() },
+//       files: { 'atomic-73d9477660ed.nnue': await (await fetch(url)).arrayBuffer() },
 //       onLine: line => console.log(line),
 //     });
 //     engine.send('uci');

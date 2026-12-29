@@ -188,7 +188,8 @@ impl UciEngine {
             }
             "eval" => self.trace_eval()?,
             "export_net" => {
-                let file = is.token().map(PathBuf::from);
+                // The path can contain spaces.
+                let file = is.rest_of_line().map(PathBuf::from);
                 let message = self.apply_idle(|engine| engine.save_network(file.as_deref()));
                 self.send(&message);
             }
@@ -464,12 +465,12 @@ const WIN_RATE_CHESS: ([f64; 4], [f64; 4]) = (
     [5.93832785, 15.61267078, -30.57816876, 69.63866711],
 );
 
-/// Atomic's model was fitted on 17,922 long games with atomic-b0d279b9e021.
-/// The mover wins half the games at a value of 360 on a full board, 395
-/// at material 58 and 552 at 17.
+/// Atomic's model was fitted on 57,818 long games with the networks since
+/// atomic-dc08d904010e. It expects the mover to win half the games at a
+/// value of 390 on a full board, 423 at material 58 and 605 at 17.
 const WIN_RATE_ATOMIC: ([f64; 4], [f64; 4]) = (
-    [-261.46420480, 803.95147110, -900.94914215, 753.53820466],
-    [-99.25575605, 238.19540550, -150.67070761, 115.23634613],
+    [-257.62778381, 830.61341166, -975.54466891, 826.04698222],
+    [-93.39532579, 249.46227739, -192.41359033, 142.35944301],
 );
 
 /// The parameters a and b of the win rate model for the material on the
@@ -660,6 +661,7 @@ mod tests {
     use crate::nnue::eval_file::{EmbeddedNetwork, EvalFile, Networks};
     use crate::nnue::network::Network as ChessNetwork;
     use crate::variant::{Atomic, Chess};
+    use crate::varibases::reader::Kind;
 
     type Buffer = Arc<Mutex<Vec<u8>>>;
 
@@ -750,7 +752,7 @@ mod tests {
     }
 
     const NETWORK_INFO: &str = concat!(
-        "info string NNUE evaluation using chess-f12a5c2e781c.nnue \
+        "info string NNUE evaluation using chess-c4ea7c94357a.nnue \
          (135MiB, (131952, 1024, 32, 32, 1))\n",
         replica!()
     );
@@ -875,12 +877,12 @@ mod tests {
                 "readyok\n{}\
                  info string ERROR: Network evaluation parameters compatible with the engine \
                  must be available.\n\
-                 info string ERROR: The network file chess-f12a5c2e781c.nnue was not loaded \
+                 info string ERROR: The network file chess-c4ea7c94357a.nnue was not loaded \
                  successfully.\n\
                  info string ERROR: The UCI option EvalFile might need to specify the full \
                  path, including the directory name, to the network file.\n\
                  info string ERROR: The default net can be downloaded from: \
-                 https://github.com/aiorla/varifish/releases/download/networks/chess-f12a5c2e781c.nnue\n\
+                 https://github.com/aiorla/varifish/releases/download/networks/chess-c4ea7c94357a.nnue\n\
                  info string ERROR: The engine will be terminated now.\n",
                 go_info(1)
             )
@@ -952,6 +954,21 @@ mod tests {
             "Failed to export a net. No network file is currently loaded. \
              Please load a network file first.\n"
         );
+    }
+
+    #[test]
+    fn node_limits_hold_from_the_start_of_each_search() {
+        // The search before must not delay the first check.
+        let out = search(&[
+            "position startpos",
+            "go depth 5",
+            "position startpos moves e2e4 c7c5 g1f3",
+            "go nodes 1",
+        ]);
+        let second = out.split("bestmove ").nth(1).unwrap();
+        let nodes = second.split(" nodes ").nth(1).unwrap();
+        let nodes: u64 = nodes.split(' ').next().unwrap().parse().unwrap();
+        assert!(nodes < 10, "{out}");
     }
 
     /// The info lines and the best move of a search's output.
@@ -1236,7 +1253,7 @@ mod tests {
     const ATOMIC_NETWORK_INFO: &str = concat!(
         "info string NNUE evaluation using Atomic \
          FullThreats+PP_3Wide+K32H3 SFNNv20 \
-         atomic-a3e16ec61fc6.nnue (128MiB, (131952, 1024, 32, 32, 1))\n",
+         atomic-73d9477660ed.nnue (128MiB, (131952, 1024, 32, 32, 1))\n",
         replica!()
     );
 
@@ -1268,12 +1285,12 @@ mod tests {
                 "{}\
                  info string ERROR: Network evaluation parameters compatible with the engine \
                  must be available.\n\
-                 info string ERROR: The network file atomic-a3e16ec61fc6.nnue was not loaded \
+                 info string ERROR: The network file atomic-73d9477660ed.nnue was not loaded \
                  successfully.\n\
                  info string ERROR: The UCI option EvalFile might need to specify the full \
                  path, including the directory name, to the network file.\n\
                  info string ERROR: The default net can be downloaded from: \
-                 https://github.com/aiorla/varifish/releases/download/networks/atomic-a3e16ec61fc6.nnue\n\
+                 https://github.com/aiorla/varifish/releases/download/networks/atomic-73d9477660ed.nnue\n\
                  info string ERROR: The engine will be terminated now.\n",
                 go_info(1)
             )
@@ -1476,7 +1493,7 @@ mod tests {
         assert!(err.contains("\nPosition: 19/19 ("), "{err}");
         assert_eq!(out.matches(" SFNNv20 embedded.nnue (").count(), 20, "{out}");
         assert!(
-            out.contains("The network file chess-f12a5c2e781c.nnue was not loaded"),
+            out.contains("The network file chess-c4ea7c94357a.nnue was not loaded"),
             "{out}"
         );
     }
@@ -1515,15 +1532,15 @@ mod tests {
         assert_eq!(wdl(VALUE_MATE, &pos), "1000 0 0");
 
         // Atomic's model: on a full board the mover wins half its games at
-        // 360, which prints as a pawn, where Atomic-Stockfish's pawn is 208.
+        // 390, which prints as a pawn, where Atomic-Stockfish's pawn is 208.
         let pos = Position::<Atomic>::new();
-        assert_eq!(wdl(0, &pos), "28 944 28");
-        assert_eq!(wdl(-300, &pos), "2 641 357");
-        assert_eq!(wdl(360, &pos), "500 499 1");
+        assert_eq!(wdl(0, &pos), "26 948 26");
+        assert_eq!(wdl(-300, &pos), "2 695 303");
+        assert_eq!(wdl(390, &pos), "501 498 1");
         assert_eq!(wdl(VALUE_MATE, &pos), "1000 0 0");
-        assert_eq!(to_cp(360, &pos), 100);
-        assert_eq!(to_cp(-360, &pos), -100);
-        assert_eq!(to_cp(PAWN_VALUE, &pos), 58);
+        assert_eq!(to_cp(390, &pos), 100);
+        assert_eq!(to_cp(-390, &pos), -100);
+        assert_eq!(to_cp(PAWN_VALUE, &pos), 53);
     }
 
     #[test]
@@ -1538,14 +1555,14 @@ mod tests {
         // 78, then 58 (no queens, a pawn each less), 17 and 8
         assert_eq!(
             pawns("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"),
-            278
+            257
         );
         assert_eq!(
             pawns("rnb1kbnr/ppppppp1/8/8/8/8/PPPPPPP1/RNB1KBNR w KQkq - 0 1"),
-            253
+            236
         );
-        assert_eq!(pawns("4k2r/ppppp3/8/8/8/8/PPPP4/4K1N1 w - - 0 1"), 181);
-        assert_eq!(pawns("4k3/pppp4/8/8/8/8/PPPP4/4K3 w - - 0 1"), 181);
+        assert_eq!(pawns("4k2r/ppppp3/8/8/8/8/PPPP4/4K1N1 w - - 0 1"), 165);
+        assert_eq!(pawns("4k3/pppp4/8/8/8/8/PPPP4/4K3 w - - 0 1"), 165);
     }
 
     #[test]
@@ -1693,6 +1710,198 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("Hand bonus"), "{out}");
+    }
+
+    /// The score and the moves of each line that a search reports last.
+    fn last_lines(out: &str, multi_pv: usize) -> Vec<(&str, Vec<&str>)> {
+        let mut lines = Vec::new();
+        for (info, pv) in out.lines().filter_map(|line| line.split_once(" pv ")) {
+            let (_, score) = info.split_once(" score ").unwrap();
+            let (score, _) = score.split_once(" nodes ").unwrap();
+            lines.push((score, pv.split(' ').collect()));
+        }
+        lines.split_off(lines.len() - multi_pv)
+    }
+
+    /// The output of an Antichess search with varibases' tables of two pieces.
+    fn search_with_distances(options: &[&str], position: &str, go: &str) -> String {
+        let dir = crate::misc::test_directory("varibases-uci");
+        crate::varibases::tests::SOLVED.write(&dir, &[Kind::Wdl, Kind::Dtw]);
+        let path = format!("setoption name SyzygyPath value {}", dir.display());
+        let mut commands = vec!["setoption name UCI_Variant value antichess", &path];
+        commands.extend(options);
+        commands.extend([position, go]);
+        let out = search_with(engine(), &commands);
+        let _ = std::fs::remove_dir_all(dir);
+        out
+    }
+
+    /// The distances of the tables settle a root without a search. Each line
+    /// goes on to the end of the game.
+    #[test]
+    fn distances_give_the_mate_and_its_whole_line() {
+        const ROOK_AND_KING: &str = "position fen 8/8/8/8/8/7k/8/R7 w - - 0 1";
+        let all = ["setoption name MultiPV value 14"];
+        let out = search_with_distances(&all, ROOK_AND_KING, "go depth 1");
+        let mates = [6, 10, 10, 11, 11, 11, 11, 11, 12, -2, -2, -2, -2, -2];
+        let lines = last_lines(&out, mates.len());
+        for ((score, line), mate) in lines.into_iter().zip(mates) {
+            assert_eq!(score, format!("mate {mate}"), "{out}");
+            // The loser makes the last move.
+            let plies = if mate > 0 { 2 * mate } else { -2 * mate - 1 };
+            assert_eq!(line.len() as i32, plies, "{out}");
+            let end = format!("{ROOK_AND_KING} moves {}", line.join(" "));
+            let end = search_with(
+                engine(),
+                &[
+                    "setoption name UCI_Variant value antichess",
+                    &end,
+                    "go depth 1",
+                ],
+            );
+            assert!(end.contains("score mate 0"), "{line:?}: {end}");
+        }
+        assert!(
+            out.contains("depth 12 seldepth 12 multipv 1 score mate 6 nodes 0 "),
+            "{out}"
+        );
+        assert!(out.contains("bestmove a1f1 "), "{out}");
+
+        // The root moves asked for, and a player that is to err, get theirs.
+        let out = search_with_distances(&[], ROOK_AND_KING, "go depth 1 searchmoves a1a6 a1a2");
+        assert!(
+            out.contains("score mate 12 ") && out.contains("bestmove a1a6"),
+            "{out}"
+        );
+        let weak = ["setoption name Skill Level value 3"];
+        let out = search_with_distances(&weak, ROOK_AND_KING, "go depth 1");
+        assert!(
+            !out.contains(" nodes 0 ") && out.contains("bestmove a1"),
+            "{out}"
+        );
+
+        // A drawn root takes a search, though of its draws alone.
+        const PAWNS: &str = "position fen 8/3P4/8/8/8/3p4/8/8 w - - 0 1";
+        let out = search_with_distances(&["setoption name MultiPV value 5"], PAWNS, "go depth 8");
+        let lines = last_lines(&out, 5);
+        let mut draws = [lines[0].1[0], lines[1].1[0]];
+        draws.sort_unstable();
+        assert_eq!(draws, ["d7d8b", "d7d8k"], "{out}");
+        assert!(lines[..2].iter().all(|line| line.0 == "cp 0"), "{out}");
+        for (score, line) in &lines[2..] {
+            let mate = score.strip_prefix("mate -").expect(&out);
+            let plies = 2 * mate.parse::<usize>().unwrap() - 1;
+            assert_eq!(line.len(), plies, "{out}");
+        }
+    }
+
+    /// Where a draw may come before the mate and the search finds no other win, the
+    /// quickest is played without a promise.
+    #[test]
+    fn distances_heed_the_50_move_rule_and_repetitions() {
+        let root = |count: i32| format!("position fen 8/8/8/8/8/7k/8/R7 w - - {count} 90");
+        let search = |options: &[&str], position: &str| {
+            let out = search_with_distances(options, position, "go depth 4");
+            assert!(out.contains("bestmove a1f1"), "{out}");
+            out.contains("score mate 6 ")
+        };
+        assert!(search(&[], &root(88)));
+        assert!(!search(&[], &root(89)));
+        assert!(search(
+            &["setoption name Syzygy50MoveRule value false"],
+            &root(89)
+        ));
+
+        // The rook and the king went to and fro.
+        let twice = format!("{} moves a1a8 h3h2 a8a1 h2h3", root(0));
+        assert!(!search(&[], &twice));
+    }
+
+    /// A pawn move starts the 50-move rule and the repetitions anew.
+    #[test]
+    fn a_pawn_move_makes_a_mate_stand() {
+        use crate::varibases::tests::write_pawn;
+        let dir = crate::misc::test_directory("varibases-pawn");
+        let path = format!("setoption name SyzygyPath value {}", dir.display());
+        let search = |position: &str| {
+            let variant = "setoption name UCI_Variant value atomic";
+            let position = format!("position fen {position}");
+            search_with(
+                engine_with_network(),
+                &[variant, &path, &position, "go depth 12"],
+            )
+        };
+
+        // The king has to step aside first, which the search finds out.
+        write_pawn(&dir, |_, _| Some(3));
+        let out = search("8/6k1/8/8/8/4K3/4P3/8 w - - 96 100");
+        assert!(out.contains(" score mate 5 "), "{out}");
+        assert!(out.contains("bestmove e3"), "{out}");
+        // The table settles what a pawn move wins at once, also where the kings
+        // went to and fro.
+        let twice = "8/6k1/8/8/8/3K4/4P3/8 w - - 0 100 moves d3c3 g7g8 c3d3 g8g7";
+        for position in ["8/6k1/8/8/8/3K4/4P3/8 w - - 96 100", twice] {
+            let out = search(position);
+            assert!(out.contains(" score mate 4 nodes 0 "), "{out}");
+            assert!(out.contains("bestmove e2e"), "{out}");
+        }
+
+        // The quickest win puts the king before its pawn, which takes too long.
+        // The one to find goes up with it first. To move the pawn at once draws, or
+        // wins later.
+        for at_once in [None, Some(8)] {
+            write_pawn(&dir, |king, pawn| match king {
+                32.. if pawn > 15 => Some(2),
+                _ if pawn > 15 => at_once,
+                _ if king == pawn + 8 => Some(3),
+                _ => Some(4),
+            });
+            let out = search("7k/8/8/8/3K4/8/4P3/8 w - - 97 100");
+            assert!(out.contains(" score mate 4 "), "{out}");
+            assert!(!out.contains(" nodes 0 "), "{out}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A line that enters the tables gets its mate from there, and goes on to the
+    /// end of the game.
+    #[test]
+    fn a_search_takes_its_mates_from_the_distances() {
+        // Both have to capture, and lead to an ending of a rook and a king.
+        for (root, score, plies) in [
+            ("8/8/8/8/6k1/7N/8/R7 b", "mate -7", 13),
+            ("8/8/8/8/8/7k/R7/n7 w", "mate 11", 22),
+        ] {
+            let position = format!("position fen {root} - - 0 1");
+            let out = search_with_distances(&[], &position, "go depth 2");
+            let (told, line) = last_lines(&out, 1).remove(0);
+            assert_eq!((told, line.len()), (score, plies), "{out}");
+        }
+    }
+
+    /// A solved root still waits for the end of an infinite search.
+    #[test]
+    fn a_solved_root_waits_for_stop() {
+        let (mut engine, out, _) = engine();
+        let dir = crate::misc::test_directory("varibases-stop");
+        crate::varibases::tests::SOLVED.write(&dir, &[Kind::Dtw]);
+        for command in [
+            "setoption name UCI_Variant value antichess",
+            &format!("setoption name SyzygyPath value {}", dir.display()),
+            "position fen 8/8/8/8/8/7k/8/R7 w - - 0 1",
+            "go infinite",
+        ] {
+            assert!(matches!(engine.execute(command), Ok(true)), "{command}");
+        }
+        while !text(&out).contains("score mate 6 ") {
+            std::thread::yield_now();
+        }
+        assert!(!text(&out).contains("bestmove"), "{}", text(&out));
+        assert!(matches!(engine.execute("stop"), Ok(true)));
+        engine.engine.wait_for_search_finished();
+        assert!(text(&out).contains("bestmove a1f1"), "{}", text(&out));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

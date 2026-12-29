@@ -24,7 +24,7 @@ one thread per engine on a Ryzen 7 7700. The Atomic and Antichess networks
 have since changed.
 
 For standard chess, we compare scores, PVs and best moves against
-[Stockfish `10aa82cd`][sf-ref] at fixed search limits.
+[Stockfish `3d0c5c22`][sf-ref] at fixed search limits.
 
 <a name="getting-started"></a>
 
@@ -35,16 +35,19 @@ For Chess960, also set `UCI_Chess960` to `true`.
 
 | Analyse online | `UCI_Variant` | NNUE download |
 | --- | --- | --- |
-| [Standard chess](https://solvedchess.com/standard#analyse) | `chess` (default) | [`chess-f12a5c2e781c.nnue`][chess] |
-| [Chess960](https://solvedchess.com/chess960#analyse) | `chess` | [`chess-f12a5c2e781c.nnue`][chess] |
-| [Atomic](https://solvedchess.com/atomic#analyse) | `atomic` | [`atomic-a3e16ec61fc6.nnue`][atomic] |
+| [Standard chess](https://solvedchess.com/standard#analyse) | `chess` (default) | [`chess-c4ea7c94357a.nnue`][chess] |
+| [Chess960](https://solvedchess.com/chess960#analyse) | `chess` | [`chess-c4ea7c94357a.nnue`][chess] |
+| [Atomic](https://solvedchess.com/atomic#analyse) | `atomic` | [`atomic-73d9477660ed.nnue`][atomic] |
 | [Antichess](https://solvedchess.com/antichess#analyse) | `antichess` | [`antichess-f0223e0d8dbd.nnue`][antichess] |
 | [Crazyhouse](https://solvedchess.com/crazyhouse#analyse) | `crazyhouse` | [`crazyhouse-b39a7a9b9831.nnue`][crazyhouse] |
 | [Three-check](https://solvedchess.com/three-check#analyse) | `3check` | [`3check-ae396b7e8123.nnue`][3check] |
 
 Run `sh fetch.sh` in the extracted folder to download and verify all five
-networks. On Windows, use Git Bash. Use [`SyzygyPath`](docs/USAGE.md#options)
-for standard chess, Chess960, Atomic and Antichess.
+networks. On Windows, use Git Bash.
+
+Set [`SyzygyPath`](docs/USAGE.md#options) to the folders of your endgame tables:
+Syzygy’s for standard chess, Chess960, Atomic and Antichess, and those of
+[varibases](docs/USAGE.md#varibases-tables) for the last two.
 
 ## Builds
 
@@ -76,11 +79,11 @@ varifish and its networks are licensed under the [GNU GPL v3 or later](LICENSE).
 [Stockfish]: https://github.com/official-stockfish/Stockfish
 [Atomic-Stockfish]: https://github.com/Belzedar94/Atomic-Stockfish
 [Fairy-Stockfish]: https://github.com/fairy-stockfish/Fairy-Stockfish
-[sf-ref]: https://github.com/official-stockfish/Stockfish/commit/10aa82cd333ff871131e6f5f679ae766868ec93f
+[sf-ref]: https://github.com/official-stockfish/Stockfish/commit/3d0c5c226c15d6eff52c3526767f524dfac6ff73
 [asf-match]: https://github.com/Belzedar94/Atomic-Stockfish/commit/63238876
 [fsf-match]: https://github.com/fairy-stockfish/Fairy-Stockfish/commit/52838835
-[chess]: https://github.com/aiorla/varifish/releases/download/networks/chess-f12a5c2e781c.nnue
-[atomic]: https://github.com/aiorla/varifish/releases/download/networks/atomic-a3e16ec61fc6.nnue
+[chess]: https://github.com/aiorla/varifish/releases/download/networks/chess-c4ea7c94357a.nnue
+[atomic]: https://github.com/aiorla/varifish/releases/download/networks/atomic-73d9477660ed.nnue
 [antichess]: https://github.com/aiorla/varifish/releases/download/networks/antichess-f0223e0d8dbd.nnue
 [crazyhouse]: https://github.com/aiorla/varifish/releases/download/networks/crazyhouse-b39a7a9b9831.nnue
 [3check]: https://github.com/aiorla/varifish/releases/download/networks/3check-ae396b7e8123.nnue

@@ -268,7 +268,6 @@ impl<V: Variant> ThreadPool<V> {
         manager.best_previous_average_score = VALUE_INFINITE;
         manager.previous_time_reduction = 0.85;
 
-        manager.calls_cnt = 0;
         manager.best_previous_score = VALUE_INFINITE;
         manager.original_time_adjust = -1.0;
         manager.tm.clear();
@@ -290,6 +289,7 @@ impl<V: Variant> ThreadPool<V> {
             let mut main = lock(&self.main_thread().worker);
             let manager = main.manager.as_deref_mut().expect("the main thread");
             manager.stop_on_ponderhit = false;
+            manager.calls_cnt = 0;
             manager.updates = updates.clone();
         }
         sh.stop.store(false, Relaxed);

@@ -1,6 +1,6 @@
 [package]
 name = "varifish"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -11,7 +11,7 @@ license = "GPL-3.0-or-later"
 # Atomic-Stockfish commit whose Atomic rules and tablebase probes it
 # reproduces.
 [package.metadata.upstream]
-stockfish = "10aa82cd333ff871131e6f5f679ae766868ec93f"
+stockfish = "3d0c5c226c15d6eff52c3526767f524dfac6ff73"
 atomic-stockfish = "00f68d61ddf1e5730956f51fcbfed1d072e54131"
 
 [dependencies]

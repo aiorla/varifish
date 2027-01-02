@@ -272,8 +272,11 @@ impl Engine {
         let paths = self.options.get("SyzygyPath").as_str().to_string();
         let variant = self.variant();
 
-        if let Some(info) = self.shared_mut().tablebases.init(variant, &paths) {
-            (self.updates.on_info_string)(&info);
+        let tell = self.updates.on_info_string.clone();
+        let tablebases = &mut self.shared_mut().tablebases;
+        if let Some(info) = tablebases.init(variant, &paths) {
+            tell(&info);
+            tablebases.tell_of_other_versions(&tell);
         }
     }
 

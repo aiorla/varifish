@@ -25,13 +25,14 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs::File;
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::bitboard::{Bitboard, edge_distance};
 use crate::movegen::{ALL, MoveList};
 use crate::position::{Position, material_key_of};
-use crate::search::RootMove;
+use crate::search::{RootMove, UpdateInfoString};
 use crate::types::*;
 use crate::variant::{Antichess, Atomic, Chess, Crazyhouse, ThreeCheck, Variant, VariantKind};
 use crate::varibases::Varibases;
@@ -661,6 +662,7 @@ mod mmap {
     pub const PROT_READ: c_int = 1;
     pub const MAP_SHARED: c_int = 1;
     pub const MADV_RANDOM: c_int = 1;
+    pub const MADV_WILLNEED: c_int = 3;
     pub const MAP_FAILED: *mut c_void = !0 as *mut c_void;
 
     unsafe extern "C" {
@@ -674,6 +676,7 @@ mod mmap {
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, length: usize) -> c_int;
         pub fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
+        pub safe fn getpagesize() -> c_int;
     }
 }
 
@@ -832,6 +835,25 @@ impl Mapping {
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: the mapping holds len readable bytes as long as it lives.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    /// Asks the system to read a range of the file at once, without waiting for
+    /// it. After the hint of random access it reads no more than the page that is
+    /// touched. Does nothing on Windows.
+    pub(crate) fn read_ahead(&self, range: Range<usize>) {
+        #[cfg(unix)]
+        {
+            let page = mmap::getpagesize() as usize;
+            let bytes = &self.bytes()[range.start / page * page..range.end];
+            let start = bytes.as_ptr().cast_mut().cast();
+            // SAFETY: these bytes are mapped, and begin with a page as the mapping
+            // does. Failure only loses the hint.
+            unsafe {
+                mmap::madvise(start, bytes.len(), mmap::MADV_WILLNEED);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = range;
     }
 }
 
@@ -1162,6 +1184,15 @@ impl Tablebases {
             }
             VariantKind::ThreeCheck | VariantKind::Crazyhouse => None,
         }
+    }
+
+    /// From now on `tell` hears if a table of varibases has another version of
+    /// the format than varifish reads.
+    pub fn tell_of_other_versions(&mut self, tell: &UpdateInfoString) {
+        self.atomic.varibases.tell_of_other_versions(tell.clone());
+        self.antichess
+            .varibases
+            .tell_of_other_versions(tell.clone());
     }
 }
 
@@ -1726,6 +1757,14 @@ impl<V: Variant> Tables<V> {
         Some((value - value.signum() * ply, stands))
     }
 
+    /// The same score by the 50-move rule, None if a table of varibases is missing
+    /// or if it is too far off for a mate score.
+    pub fn probe_by_rule(&self, pos: &mut Position<V>, ply: i32) -> Option<Value> {
+        let value = self.varibases.probe_by_rule(pos)?;
+        let near = value == VALUE_DRAW || ply + plies_to_mate(value) < MAX_PLY;
+        near.then_some(value - value.signum() * ply)
+    }
+
     fn probe_antichess_wdl(&self, pos: &mut Position<V>, result: &mut ProbeState) -> WdlScore {
         if pos.is_antichess_win() {
             *result = ProbeState::ZeroingBestMove;
@@ -2033,7 +2072,28 @@ impl<V: Variant> Tables<V> {
     /// In short, if a move is available resulting in dtz + 50-move-counter
     /// <= 99, then do not accept moves leading to dtz + 50-move-counter ==
     /// 100.
+    ///
+    /// Varibases' tables tell n exactly, but for a draw under the 50-move rule
+    /// no more than that it is one, as 101 or -101. Syzygy's then tell more.
     pub fn probe_dtz(&self, pos: &mut Position<V>, result: &mut ProbeState) -> i32 {
+        *result = ProbeState::Ok;
+        let own = self.varibases.probe_dtz(pos);
+        if let Some(dtz) = own
+            && dtz.abs() <= 100
+        {
+            return dtz;
+        }
+        let dtz = self.probe_syzygy_dtz(pos, result);
+        match own {
+            Some(own) if *result == ProbeState::Fail => {
+                *result = ProbeState::Ok;
+                own
+            }
+            _ => dtz,
+        }
+    }
+
+    fn probe_syzygy_dtz(&self, pos: &mut Position<V>, result: &mut ProbeState) -> i32 {
         *result = ProbeState::Ok;
         if V::SYZYGY.captures_compulsory {
             return self.probe_antichess_dtz(pos, result, true);
@@ -2081,7 +2141,7 @@ impl<V: Variant> Tables<V> {
             let mut dtz = if zeroing {
                 -dtz_before_zeroing(self.search::<false>(pos, result))
             } else {
-                -self.probe_dtz(pos, result)
+                -self.probe_syzygy_dtz(pos, result)
             };
 
             // If the move mates, force minDTZ to 1
@@ -2113,7 +2173,8 @@ impl<V: Variant> Tables<V> {
     }
 
     /// Use the distances of varibases' tables to rank root moves: the quickest
-    /// win first and the quickest loss last, with the mate as their score.
+    /// win first and the quickest loss last, with the mate as their score. If all
+    /// kinds of tables are there, they go by the 50-move rule.
     ///
     /// None indicates that not all probes were successful. Otherwise tells
     /// whether this settles the root, or the 50-move rule or a repetition may
@@ -2137,11 +2198,21 @@ impl<V: Variant> Tables<V> {
 
         for m in root_moves.iter_mut() {
             pos.make_move(m.pv[0], &mut scratch);
-            let told = if (rule50 && pos.is_draw(1)) || pos.is_repetition(1) {
+            let mut told = if (rule50 && pos.is_draw(1)) || pos.is_repetition(1) {
                 Some((VALUE_DRAW, true))
             } else {
                 self.probe_dtw(pos, 1, rule50)
             };
+            // A draw by the rule keeps its rank, as the other side may yet go wrong,
+            // but it needs no search.
+            let mut drawn = false;
+            if rule50 && let Some((_, false)) = told {
+                match self.probe_by_rule(pos, 1) {
+                    Some(VALUE_DRAW) => drawn = true,
+                    Some(value) => told = Some((value, true)),
+                    None => {}
+                }
+            }
             // Whether the result would stand if the rule's count began here, as after a
             // capture or pawn move it does. Of a win too long for the rule only an
             // outcome tells.
@@ -2167,15 +2238,15 @@ impl<V: Variant> Tables<V> {
                 Some(false) => 4,
             };
             m.tb_rank = value.signum() * 2 * MAX_PLY * doubts - value;
-            m.tb_score = if open && anew == Some(true) {
+            m.tb_score = if open && anew == Some(true) && !drawn {
                 -value.signum() * VALUE_TB
             } else if stands {
                 -value
             } else {
                 VALUE_DRAW - 2 * value.signum()
             };
-            best_rank = best_rank.max((m.tb_rank, stands));
-            best_value = best_value.max((-value, stands));
+            best_rank = best_rank.max((m.tb_rank, stands || drawn));
+            best_value = best_value.max((-value, stands || drawn));
         }
 
         Some(best_rank.1 && best_value.1)

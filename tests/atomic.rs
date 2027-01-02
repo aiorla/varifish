@@ -230,13 +230,14 @@ fn check_position(pos: &mut Position, sk: &SkAtomic, chess960: bool, seen: &mut 
         (new.rule50, new.ep_square, new.checkers_bb),
         "{fen}"
     );
-    assert_eq!(
-        (st.blockers_for_king, st.pinners),
-        (new.blockers_for_king, new.pinners),
-        "{fen}"
-    );
-    assert_eq!(st.check_squares, new.check_squares, "{fen}");
-    assert_eq!(st.piece_placement, new.piece_placement, "{fen}");
+    let check_info = |pos: &Position| {
+        pos.ensure_check_info();
+        (
+            [WHITE, BLACK].map(|c| (pos.blockers_for_king(c), pos.pinners(c))),
+            [PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING].map(|pt| pos.check_squares(pt)),
+        )
+    };
+    assert_eq!(check_info(pos), check_info(&fresh), "{fen}");
     let threats_by = |pos: &Position| {
         [ALL_PIECES, PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING].map(|pt| pos.threats_by(pt))
     };
@@ -349,11 +350,6 @@ fn check_position(pos: &mut Position, sk: &SkAtomic, chess960: bool, seen: &mut 
         pos.do_null_move();
         let fresh = Position::from_fen(&pos.fen(), chess960).unwrap();
         assert_eq!(pos.state().key, fresh.state().key, "{fen}");
-        assert_eq!(
-            pos.state().piece_placement,
-            fresh.state().piece_placement,
-            "{fen}"
-        );
         pos.undo_null_move();
         assert_eq!((pos.fen(), pos.state().clone()), (fen.clone(), state));
     }

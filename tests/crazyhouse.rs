@@ -205,7 +205,6 @@ fn check_position(pos: &mut Position, sk: &SkCrazyhouse, chess960: bool) {
         ),
         "{fen}"
     );
-    assert_eq!(st.piece_placement, new.piece_placement, "{fen}");
     assert_eq!((pos.key(), pos.game_ply()), (fresh.key(), fresh.game_ply()));
 
     // Move generation kinds equal ALL in the same order

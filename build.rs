@@ -21,10 +21,14 @@ fn main() {
     let use_sse41 = use_ssse3 && has("sse4.1");
     let use_avx2 = use_sse41 && has("avx2");
     let use_avx512 = use_avx2 && has("avx512f") && has("avx512bw") && has("avx512vl");
-    let use_vnni = use_avx512 && has("avx512vnni");
+    // The dot products of bytes, of AVX-512 or, as USE_AVXVNNI, in 256 bits
+    // for processors without it
+    let use_avx512vnni = use_avx512 && has("avx512vnni");
+    let use_avxvnni = use_avx2 && !use_avx512 && has("avxvnni");
+    let use_vnni = use_avx512vnni || use_avxvnni;
     // The instruction sets of Stockfish's x86-64-avx512icl, which Ice Lake
     // and Zen 4 have
-    let use_avx512icl = use_vnni
+    let use_avx512icl = use_avx512vnni
         && [
             "avx512cd",
             "avx512dq",
@@ -64,6 +68,7 @@ fn main() {
         ("use_avx2", use_avx2),
         ("use_avx512", use_avx512),
         ("use_vnni", use_vnni),
+        ("use_avxvnni", use_avxvnni),
         ("use_avx512icl", use_avx512icl),
         ("use_pext", use_pext),
         ("use_neon", use_neon),

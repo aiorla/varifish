@@ -12,6 +12,7 @@
 use std::mem::MaybeUninit;
 
 use crate::memory::LargePageBox;
+use crate::nnue::Caches;
 use crate::nnue::accumulator::{AccumulatorCaches, AccumulatorStack};
 use crate::nnue::architecture::{L1, NetworkArchitecture};
 use crate::nnue::common::Aligned;
@@ -22,7 +23,7 @@ use crate::nnue::network::{
     write_extra_bias_body,
 };
 use crate::nnue::nnz_helper::NnzInfo;
-use crate::position::{CrazyhouseState, HAND_TYPES, Position};
+use crate::position::{HAND_TYPES, Position};
 use crate::types::*;
 use crate::variant::Crazyhouse;
 
@@ -77,28 +78,91 @@ fn hand_band(total: u8) -> usize {
     }
 }
 
-/// Sums the active unary pocket feature rows for `perspective` into an L1
-/// additive bias vector.
-fn accumulate_hand_bias(
-    hand_weights: &[Aligned<[i16; L1]>; HAND_FEATURES],
-    extra: &CrazyhouseState,
-    perspective: Color,
-) -> Aligned<[i16; L1]> {
-    let mut bias = Aligned([0i16; L1]);
-    for (rel, color) in [perspective, !perspective].into_iter().enumerate() {
-        let side_base = rel * HAND_FEATURES_PER_SIDE;
-        for (pt_idx, &cap) in HAND_CAPS.iter().enumerate() {
-            let cnt = (extra.hand[color.idx()][pt_idx] as usize).min(cap);
-            let base = side_base + HAND_OFFSETS[pt_idx];
-            for k in 0..cnt {
-                let row = &hand_weights[base + k].0;
-                for (dst, &src) in bias.0.iter_mut().zip(row.iter()) {
-                    *dst = dst.wrapping_add(src);
+/// The sum of the pocket rows of a perspective, for the hands it was last
+/// computed for. Few of them change from one evaluation to the next, so an
+/// update adds and subtracts the rows of those that did.
+#[repr(C, align(64))]
+struct HandSum {
+    sum: [i16; L1],
+    hand: [[u8; HAND_TYPES]; COLOR_NB],
+}
+
+impl HandSum {
+    /// The sum of no rows, for empty hands
+    fn clear(&mut self) {
+        self.sum = [0; L1];
+        self.hand = Default::default();
+    }
+
+    /// The sum for the hands `hand`
+    #[inline(always)]
+    fn update(
+        &mut self,
+        hand_weights: &[Aligned<[i16; L1]>; HAND_FEATURES],
+        hand: &[[u8; HAND_TYPES]; COLOR_NB],
+        perspective: Color,
+    ) -> &[i16; L1] {
+        if self.hand != *hand {
+            self.change(hand_weights, hand, perspective);
+        }
+        &self.sum
+    }
+
+    #[inline(never)]
+    fn change(
+        &mut self,
+        hand_weights: &[Aligned<[i16; L1]>; HAND_FEATURES],
+        hand: &[[u8; HAND_TYPES]; COLOR_NB],
+        perspective: Color,
+    ) {
+        for (rel, color) in [perspective, !perspective].into_iter().enumerate() {
+            for (pt_idx, &cap) in HAND_CAPS.iter().enumerate() {
+                let before = usize::from(self.hand[color.idx()][pt_idx]).min(cap);
+                let after = usize::from(hand[color.idx()][pt_idx]).min(cap);
+                let rows = &hand_weights[rel * HAND_FEATURES_PER_SIDE + HAND_OFFSETS[pt_idx]..];
+                for row in &rows[before.min(after)..before.max(after)] {
+                    let sums = self.sum.iter_mut().zip(&row.0);
+                    if after > before {
+                        sums.for_each(|(sum, &weight)| *sum = sum.wrapping_add(weight));
+                    } else {
+                        sums.for_each(|(sum, &weight)| *sum = sum.wrapping_sub(weight));
+                    }
                 }
             }
         }
+        self.hand = *hand;
     }
-    bias
+}
+
+/// A search thread's caches for Crazyhouse: the accumulations, as for chess,
+/// and each perspective's sum of the pocket rows.
+pub struct CrazyhouseCaches {
+    pub(crate) accumulators: AccumulatorCaches,
+    hands: [HandSum; COLOR_NB],
+}
+
+impl AsMut<AccumulatorCaches> for CrazyhouseCaches {
+    #[inline(always)]
+    fn as_mut(&mut self) -> &mut AccumulatorCaches {
+        &mut self.accumulators
+    }
+}
+
+impl Caches<CrazyhouseNetwork> for CrazyhouseCaches {
+    fn new(network: Option<&CrazyhouseNetwork>) -> LargePageBox<Self> {
+        // SAFETY: zero bytes make entries.
+        let mut caches = unsafe { LargePageBox::<Self>::zeroed() };
+        if let Some(network) = network {
+            caches.clear(network);
+        }
+        caches
+    }
+
+    fn clear(&mut self, network: &CrazyhouseNetwork) {
+        let biases = &network.feature_transformer.biases.0;
+        self.accumulators.clear_with_biases(biases);
+        self.hands.iter_mut().for_each(HandSum::clear);
+    }
 }
 
 impl CrazyhouseNetwork {
@@ -111,7 +175,9 @@ impl CrazyhouseNetwork {
     /// A network whose parameters are all zero.
     pub fn zeroed() -> LargePageBox<CrazyhouseNetwork> {
         // SAFETY: all parameters are integers.
-        unsafe { LargePageBox::zeroed() }
+        let mut network = unsafe { LargePageBox::<CrazyhouseNetwork>::zeroed() };
+        network.feature_transformer.clear_weights();
+        network
     }
 
     /// A zeroed network storing `stored` layer stacks (1..=144), the others
@@ -130,7 +196,8 @@ impl CrazyhouseNetwork {
 
     /// Reads a Crazyhouse SFNNv20 network file and its description.
     pub fn read(bytes: &[u8]) -> Option<(LargePageBox<CrazyhouseNetwork>, Vec<u8>)> {
-        let mut network = Self::zeroed();
+        // SAFETY: all parameters are integers, read below.
+        let mut network = unsafe { LargePageBox::<Self>::zeroed() };
         let net = &mut *network;
         let description = read_extra_bias_body(
             bytes,
@@ -165,24 +232,32 @@ impl CrazyhouseNetwork {
         &self,
         pos: &Position<Crazyhouse>,
         accumulators: &mut AccumulatorStack,
-        caches: &mut AccumulatorCaches,
+        caches: &mut CrazyhouseCaches,
         output: &'a mut MaybeUninit<Aligned<[u8; L1]>>,
         nnz_info: &mut NnzInfo,
     ) -> &'a [u8; L1] {
+        let CrazyhouseCaches {
+            accumulators: caches,
+            hands: [white, black],
+        } = caches;
         let extra = &pos.state().extra;
         if !extra.has_any(WHITE) && !extra.has_any(BLACK) {
             return self
                 .feature_transformer
                 .transform(pos, accumulators, caches, output, nnz_info);
         }
-        let stm = pos.side_to_move();
-        let stm_bias = accumulate_hand_bias(&self.hand_weights, extra, stm);
-        let ntm_bias = accumulate_hand_bias(&self.hand_weights, extra, !stm);
+        let white = white.update(&self.hand_weights, &extra.hand, WHITE);
+        let black = black.update(&self.hand_weights, &extra.hand, BLACK);
+        let biases = if pos.side_to_move() == WHITE {
+            [white, black]
+        } else {
+            [black, white]
+        };
         self.feature_transformer.transform_with_bias(
             pos,
             accumulators,
             caches,
-            [&stm_bias.0, &ntm_bias.0],
+            biases,
             output,
             nnz_info,
         )
@@ -193,7 +268,7 @@ impl CrazyhouseNetwork {
         &self,
         pos: &Position<Crazyhouse>,
         accumulators: &mut AccumulatorStack,
-        caches: &mut AccumulatorCaches,
+        caches: &mut CrazyhouseCaches,
     ) -> Value {
         let mut transformed_features = MaybeUninit::<Aligned<[u8; L1]>>::uninit();
         let mut nnz_info = NnzInfo::default();
@@ -214,7 +289,7 @@ impl CrazyhouseNetwork {
         &self,
         pos: &Position<Crazyhouse>,
         accumulators: &mut AccumulatorStack,
-        caches: &mut AccumulatorCaches,
+        caches: &mut CrazyhouseCaches,
     ) -> NnueEvalTrace<LAYER_STACKS> {
         let mut transformed_features = MaybeUninit::<Aligned<[u8; L1]>>::uninit();
         let mut nnz_info = NnzInfo::default();
@@ -282,25 +357,11 @@ impl NetworkFile for CrazyhouseNetwork {
     }
 }
 
-impl crate::nnue::Caches<CrazyhouseNetwork> for AccumulatorCaches {
-    fn new(network: Option<&CrazyhouseNetwork>) -> LargePageBox<Self> {
-        let mut caches = AccumulatorCaches::empty();
-        if let Some(network) = network {
-            caches.clear_with_biases(&network.feature_transformer.biases.0);
-        }
-        caches
-    }
-
-    fn clear(&mut self, network: &CrazyhouseNetwork) {
-        self.clear_with_biases(&network.feature_transformer.biases.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nnue::Caches;
     use crate::nnue::common::Reader;
+    use crate::nnue::feature_transformer::FileParameters;
     use crate::nnue::network::Network as ChessNetwork;
 
     #[test]
@@ -353,21 +414,7 @@ mod tests {
         use crate::nnue::eval_file::{EvalFile, Networks};
 
         let mut net = CrazyhouseNetwork::zeroed_with_stacks(1);
-        for (i, b) in net.feature_transformer.biases.0.iter_mut().enumerate() {
-            *b = ((i as i16 * 13 + 5) % 25) - 12;
-        }
-        for (i, w) in net.feature_transformer.weights.0.iter_mut().enumerate() {
-            *w = ((i * 7 + 1) % 7) as i8 - 3;
-        }
-        for (i, w) in net
-            .feature_transformer
-            .threat_and_pp_weights
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            *w = ((i * 5 + 3) % 5) as i8 - 2;
-        }
+        FileParameters::small(&mut Prng::new(20261231)).load(&mut net.feature_transformer);
         for (h, row) in net.hand_weights.iter_mut().enumerate() {
             for (i, v) in row.0.iter_mut().enumerate() {
                 *v = (((h as i32 * 19 + i as i32 * 3) % 127) - 63) as i16;
@@ -381,8 +428,7 @@ mod tests {
         let mut reader = Reader::new(&stack_bytes);
         assert!(net.network[0].read_parameters(&mut reader) && reader.at_end());
 
-        let caches_for =
-            |n: &CrazyhouseNetwork| <AccumulatorCaches as Caches<CrazyhouseNetwork>>::new(Some(n));
+        let caches_for = |n: &CrazyhouseNetwork| CrazyhouseCaches::new(Some(n));
         let bytes = net.write(b"non-zero crazyhouse");
         let (loaded, _) = CrazyhouseNetwork::read(&bytes).unwrap();
         let mut caches = caches_for(&loaded);

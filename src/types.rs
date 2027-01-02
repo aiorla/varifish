@@ -113,13 +113,13 @@ pub const fn is_valid(value: Value) -> bool {
 }
 
 pub const fn is_win(value: Value) -> bool {
-    debug_assert!(is_valid(value));
+    debug_assert!(is_valid(value) && value != VALUE_INFINITE);
     value >= VALUE_TB_WIN_IN_MAX_PLY
 }
 
 pub const fn is_loss(value: Value) -> bool {
-    debug_assert!(is_valid(value));
-    value <= VALUE_TB_LOSS_IN_MAX_PLY
+    debug_assert!(is_valid(value) && value != VALUE_INFINITE);
+    value != -VALUE_INFINITE && value <= VALUE_TB_LOSS_IN_MAX_PLY
 }
 
 pub const fn is_decisive(value: Value) -> bool {
@@ -127,13 +127,13 @@ pub const fn is_decisive(value: Value) -> bool {
 }
 
 pub const fn is_mate(value: Value) -> bool {
-    debug_assert!(is_valid(value));
+    debug_assert!(is_valid(value) && value != VALUE_INFINITE);
     value >= VALUE_MATE_IN_MAX_PLY
 }
 
 pub const fn is_mated(value: Value) -> bool {
-    debug_assert!(is_valid(value));
-    value <= VALUE_MATED_IN_MAX_PLY
+    debug_assert!(is_valid(value) && value != VALUE_INFINITE);
+    value != -VALUE_INFINITE && value <= VALUE_MATED_IN_MAX_PLY
 }
 
 pub const fn is_mate_or_mated(value: Value) -> bool {
@@ -612,10 +612,12 @@ pub struct DirtyPiece {
 pub struct DirtyThreat(pub u32);
 
 impl DirtyThreat {
-    pub const PC_SQ_OFFSET: u32 = 0;
-    pub const THREATENED_SQ_OFFSET: u32 = 8;
+    // Squares and pieces are read together as positions in two tables, see
+    // FullThreats
+    pub const THREATENED_SQ_OFFSET: u32 = 0;
+    pub const PC_SQ_OFFSET: u32 = 6;
+    pub const PC_OFFSET: u32 = 12;
     pub const THREATENED_PC_OFFSET: u32 = 16;
-    pub const PC_OFFSET: u32 = 20;
 
     #[inline(always)]
     pub const fn new(
@@ -625,6 +627,7 @@ impl DirtyThreat {
         threatened_sq: Square,
         add: bool,
     ) -> DirtyThreat {
+        debug_assert!(pc_sq.0 < 64 && threatened_sq.0 < 64);
         DirtyThreat(
             ((add as u32) << 31)
                 | ((pc.0 as u32) << Self::PC_OFFSET)
@@ -646,12 +649,12 @@ impl DirtyThreat {
 
     #[inline(always)]
     pub const fn threatened_sq(self) -> Square {
-        Square((self.0 >> Self::THREATENED_SQ_OFFSET & 0xff) as u8)
+        Square((self.0 >> Self::THREATENED_SQ_OFFSET & 0x3f) as u8)
     }
 
     #[inline(always)]
     pub const fn pc_sq(self) -> Square {
-        Square((self.0 >> Self::PC_SQ_OFFSET & 0xff) as u8)
+        Square((self.0 >> Self::PC_SQ_OFFSET & 0x3f) as u8)
     }
 
     #[inline(always)]
@@ -677,9 +680,11 @@ pub struct DirtyPawnPairs {
     pub after: [crate::bitboard::Bitboard; COLOR_NB],
 }
 
-/// Everything a move changes that the network follows.
+/// Everything a move changes that the network follows, and the key of the
+/// position it leads to.
 #[derive(Clone, Default)]
 pub struct Dirties {
+    pub key: Key,
     pub dirty_piece: DirtyPiece,
     pub dirty_threats: DirtyThreats,
     pub dirty_pawn_pairs: DirtyPawnPairs,
@@ -781,9 +786,11 @@ impl ThreatRecord {
 /// Everything an Atomic move changes that the network follows: the move as
 /// `DirtyPiece` records a chess move, but where a capture explodes the
 /// capturing piece `to` is `Square::NONE` and nothing is added, the other
-/// pieces the capture explodes, and where to record the threats it changes.
+/// pieces the capture explodes, and where to record the threats it changes;
+/// and the key of the position it leads to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct AtomicDirties {
+    pub key: Key,
     pub dirty_piece: DirtyPiece,
     pub blast: Blast,
     pub threats: ThreatRecord,

@@ -24,7 +24,7 @@ one thread per engine on a Ryzen 7 7700. The Atomic and Antichess networks
 have since changed.
 
 For standard chess, we compare scores, PVs and best moves against
-[Stockfish `3d0c5c22`][sf-ref] at fixed search limits.
+[Stockfish `8af363cd`][sf-ref] at fixed search limits.
 
 <a name="getting-started"></a>
 
@@ -35,8 +35,8 @@ For Chess960, also set `UCI_Chess960` to `true`.
 
 | Analyse online | `UCI_Variant` | NNUE download |
 | --- | --- | --- |
-| [Standard chess](https://solvedchess.com/standard#analyse) | `chess` (default) | [`chess-c4ea7c94357a.nnue`][chess] |
-| [Chess960](https://solvedchess.com/chess960#analyse) | `chess` | [`chess-c4ea7c94357a.nnue`][chess] |
+| [Standard chess](https://solvedchess.com/standard#analyse) | `chess` (default) | [`chess-36f9fbc7c134.nnue`][chess] |
+| [Chess960](https://solvedchess.com/chess960#analyse) | `chess` | [`chess-36f9fbc7c134.nnue`][chess] |
 | [Atomic](https://solvedchess.com/atomic#analyse) | `atomic` | [`atomic-73d9477660ed.nnue`][atomic] |
 | [Antichess](https://solvedchess.com/antichess#analyse) | `antichess` | [`antichess-f0223e0d8dbd.nnue`][antichess] |
 | [Crazyhouse](https://solvedchess.com/crazyhouse#analyse) | `crazyhouse` | [`crazyhouse-b39a7a9b9831.nnue`][crazyhouse] |
@@ -79,10 +79,10 @@ varifish and its networks are licensed under the [GNU GPL v3 or later](LICENSE).
 [Stockfish]: https://github.com/official-stockfish/Stockfish
 [Atomic-Stockfish]: https://github.com/Belzedar94/Atomic-Stockfish
 [Fairy-Stockfish]: https://github.com/fairy-stockfish/Fairy-Stockfish
-[sf-ref]: https://github.com/official-stockfish/Stockfish/commit/3d0c5c226c15d6eff52c3526767f524dfac6ff73
+[sf-ref]: https://github.com/official-stockfish/Stockfish/commit/8af363cdd7d1376b8fb81211508ac7df50934bd3
 [asf-match]: https://github.com/Belzedar94/Atomic-Stockfish/commit/63238876
 [fsf-match]: https://github.com/fairy-stockfish/Fairy-Stockfish/commit/52838835
-[chess]: https://github.com/aiorla/varifish/releases/download/networks/chess-c4ea7c94357a.nnue
+[chess]: https://github.com/aiorla/varifish/releases/download/networks/chess-36f9fbc7c134.nnue
 [atomic]: https://github.com/aiorla/varifish/releases/download/networks/atomic-73d9477660ed.nnue
 [antichess]: https://github.com/aiorla/varifish/releases/download/networks/antichess-f0223e0d8dbd.nnue
 [crazyhouse]: https://github.com/aiorla/varifish/releases/download/networks/crazyhouse-b39a7a9b9831.nnue

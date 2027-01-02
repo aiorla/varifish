@@ -4,7 +4,7 @@
 //! legality on top of chess's.
 
 use crate::misc::Prng;
-use crate::movegen::{ALL, GenType, MoveList, Moves};
+use crate::movegen::{ALL, GenType, MoveList, MoveSink};
 use crate::position::Position;
 use crate::types::*;
 use crate::variant::{ThreeCheck, Variant};
@@ -178,7 +178,7 @@ impl Position<ThreeCheck> {
     /// Appends the legal Three-check moves of kind `T` to `moves`, or none if
     /// either side has already given three checks.
     #[inline]
-    pub(crate) fn three_check_generate<const T: GenType>(&self, moves: &mut Moves) {
+    pub(crate) fn three_check_generate<const T: GenType>(&self, moves: &mut impl MoveSink) {
         if self.st().extra.is_over() {
             return;
         }

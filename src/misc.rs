@@ -94,11 +94,48 @@ impl<T: Copy, const N: usize> ValueList<T, N> {
         self.size = 0;
     }
 
+    /// The value at `i`, without a bounds check in optimized builds.
+    ///
+    /// # Safety
+    ///
+    /// The value must have been written.
+    #[inline(always)]
+    pub unsafe fn at(&self, i: usize) -> T {
+        debug_assert!(i < N);
+        // SAFETY: by the caller.
+        unsafe { self.values[i & (N - 1)].assume_init() }
+    }
+
+    /// Writes the value at `i`, in the list or behind its end, which
+    /// `set_len` then moves.
+    #[inline(always)]
+    pub fn set(&mut self, i: usize, value: T) {
+        debug_assert!(i < N);
+        self.values[i & (N - 1)] = MaybeUninit::new(value);
+    }
+
+    /// # Safety
+    ///
+    /// The first `len` values, of at most `N`, must have been written.
+    #[inline(always)]
+    pub unsafe fn set_len(&mut self, len: usize) {
+        debug_assert!(len <= N);
+        self.size = len;
+    }
+
     #[inline(always)]
     pub fn push(&mut self, value: T) {
         debug_assert!(self.size < N, "ValueList overflow");
         self.values[self.size & (N - 1)] = MaybeUninit::new(value);
         self.size += 1;
+    }
+
+    /// Pushes `value` if `cond`, without branching.
+    #[inline(always)]
+    pub fn push_if(&mut self, value: T, cond: bool) {
+        debug_assert!(self.size < N, "ValueList overflow");
+        self.values[self.size & (N - 1)] = MaybeUninit::new(value);
+        self.size += usize::from(cond);
     }
 
     /// Appends the first `count` of the `width` values that `store` writes
@@ -209,40 +246,6 @@ impl<'a, T: Copy, const N: usize> IntoIterator for &'a ValueList<T, N> {
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
-}
-
-/// Asks the processor to bring the cache line at `addr` into a low level of
-/// cache, for reading soon: Stockfish's `prefetch<READ, LOW>`. Any address
-/// is fine, as a prefetch never faults.
-#[inline(always)]
-pub fn prefetch_low<T>(addr: *const T) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: x86-64 always has SSE.
-    unsafe {
-        use std::arch::x86_64::{_MM_HINT_T2, _mm_prefetch};
-        _mm_prefetch::<_MM_HINT_T2>(addr.cast());
-    }
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    // SAFETY: the instruction only hints the memory system. Apple silicon has
-    // no L3 cache, so target L2.
-    unsafe {
-        std::arch::asm!(
-            "prfm pldl2keep, [{addr}]",
-            addr = in(reg) addr,
-            options(nostack, readonly, preserves_flags)
-        );
-    }
-    #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
-    // SAFETY: the instruction only hints the memory system.
-    unsafe {
-        std::arch::asm!(
-            "prfm pldl3keep, [{addr}]",
-            addr = in(reg) addr,
-            options(nostack, readonly, preserves_flags)
-        );
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = addr;
 }
 
 /// Asks the processor to bring the cache line at `addr` into the closest

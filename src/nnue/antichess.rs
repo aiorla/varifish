@@ -9,9 +9,8 @@
 //!   by its role only where that was the attacker's own, and as a friendly one
 //!   otherwise; those networks carry another hash and are not read.
 //! - **PP_3Wide** (4,560 features): pawn pairs on the same or adjacent files,
-//!   vertically oriented per perspective (indices `60_032..64_592`, fitting in
-//!   `u16` alongside threats to reuse Stockfish's SIMD paired-widening-add
-//!   kernels).
+//!   vertically oriented per perspective (indices `60_032..64_592`, after the
+//!   threats').
 //! - **AntichessPsq** (4 × 768 = 3,072 features): all 12 piece types on all 64
 //!   squares in 4 total-piece-count blocks (`1..=8`, `9..=16`, `17..=24`,
 //!   `25..=32`), with a compact 4-block Finny cache per perspective.
@@ -27,33 +26,29 @@
 use std::mem::MaybeUninit;
 
 use crate::attacks::{PSEUDO_ATTACKS, attacks_bb};
-use crate::bitboard::{Bitboard, pawn_pair_bb, square_bb};
+use crate::bitboard::Bitboard;
 use crate::memory::LargePageBox;
 use crate::misc::ValueList;
-use crate::nnue::accumulator::{
-    DIMENSIONS, Tile, apply_changed_features, apply_features, apply_features_but_odd,
-    apply_odd_features, load_tile, store_tile,
-};
+use crate::nnue::accumulator::{ROOT_KEY, get_changed_pieces, update_accumulator};
 use crate::nnue::architecture::{L1, L2, L3, NetworkArchitecture};
-use crate::nnue::common::{Aligned, Reader, VERSION, write_i8s, write_i16s, write_u32};
+use crate::nnue::common::{
+    Aligned, Reader, RowLists, VERSION, WEIGHT_OFFSET, write_i16s, write_u32, write_weights,
+};
 use crate::nnue::eval_file::NetworkFile;
 use crate::nnue::feature_transformer::{
     FeatureTransformer as ChessFeatureTransformer, INVERSE_PACKUS_EPI16_ORDER, PACKUS_EPI16_ORDER,
     combine_hash, permute,
 };
-use crate::nnue::features::pp_3wide::Pp3Wide;
+use crate::nnue::features::pp_3wide::{Pp3Wide, for_each_changed_pair, for_each_pair};
 use crate::nnue::network::{
     LAYER_STACK_TABLE_HASH, NnueEvalTrace, read_hash, read_header, read_layer_stack_table_n,
     write_layer_stack_table_n,
 };
 use crate::nnue::nnz_helper::NnzInfo;
-use crate::nnue::simd::TILE_HEIGHT;
 use crate::nnue::{Accumulators, Caches};
 use crate::position::Position;
 use crate::types::*;
 use crate::variant::Antichess;
-
-const _: () = assert!(DIMENSIONS == L1);
 
 /// Default filename for Antichess's dedicated SFNNv20 network.
 pub const EVAL_FILE_DEFAULT_NAME: &str = "antichess-f0223e0d8dbd.nnue";
@@ -105,12 +100,8 @@ pub const PAWN_STATES: usize = 4;
 pub const RAW_LAYER_STACKS: usize = PIECE_BANDS * PIECE_BANDS * PAWN_STATES;
 pub const LAYER_STACKS: usize = RAW_LAYER_STACKS;
 
-/// Piece-square index list (at most 32 pieces on the board).
-pub type PsqIndexList = ValueList<u16, 32>;
 /// Active threat + pawn-pair index list.
 pub type ActiveThreatList = ValueList<u16, 512>;
-/// Changed threat + pawn-pair index list for a single move.
-type ChangedThreatList = ValueList<u16, 256>;
 
 /// Piece-square block of a position by total piece count (`0..4`).
 #[inline(always)]
@@ -334,158 +325,71 @@ pub fn append_active_pawn_pairs<const N: usize>(
     pawns: [Bitboard; COLOR_NB],
     active: &mut ValueList<u16, N>,
 ) {
-    let wp = pawns[WHITE.idx()];
-    let bp = pawns[BLACK.idx()];
-
-    // White-White pairs (sq1 < sq2)
-    let mut bb = wp;
-    while bb.any() {
-        let sq1 = bb.pop_lsb();
-        let mut partners = pawn_pair_bb(sq1) & bb;
-        while partners.any() {
-            let sq2 = partners.pop_lsb();
-            active.push(pawn_pair_index(perspective, WHITE, sq1, WHITE, sq2));
-        }
-    }
-
-    // Black-Black pairs (sq1 < sq2)
-    let mut bb = bp;
-    while bb.any() {
-        let sq1 = bb.pop_lsb();
-        let mut partners = pawn_pair_bb(sq1) & bb;
-        while partners.any() {
-            let sq2 = partners.pop_lsb();
-            active.push(pawn_pair_index(perspective, BLACK, sq1, BLACK, sq2));
-        }
-    }
-
-    // White-Black pairs
-    let mut bb = wp;
-    while bb.any() {
-        let sq1 = bb.pop_lsb();
-        let mut partners = pawn_pair_bb(sq1) & bp;
-        while partners.any() {
-            let sq2 = partners.pop_lsb();
-            active.push(pawn_pair_index(perspective, WHITE, sq1, BLACK, sq2));
-        }
-    }
+    for_each_pair(pawns[0] | pawns[1], pawns, |(c1, sq1), (c2, sq2)| {
+        active.push(pawn_pair_index(perspective, c1, sq1, c2, sq2));
+    });
 }
 
-/// Appends changed pawn-pair indices between `dpps.before` and `dpps.after`.
-fn append_changed_pawn_pairs<const N: usize>(
-    perspective: Color,
-    dpps: &DirtyPawnPairs,
-    removed: &mut ValueList<u16, N>,
-    added: &mut ValueList<u16, N>,
-) {
-    let wb = dpps.before[WHITE.idx()];
-    let bb = dpps.before[BLACK.idx()];
-    let wa = dpps.after[WHITE.idx()];
-    let ba = dpps.after[BLACK.idx()];
-    if wb == wa && bb == ba {
-        return;
-    }
-
-    let rem_w = wb & !wa;
-    let add_w = wa & !wb;
-    let rem_b = bb & !ba;
-    let add_b = ba & !bb;
-
-    let mut cur_w = wb;
-    let mut cur_b = bb;
-
-    for sq in rem_w {
-        cur_w ^= square_bb(sq);
-        let mask = pawn_pair_bb(sq);
-        for p in mask & cur_w {
-            removed.push(pawn_pair_index(perspective, WHITE, sq, WHITE, p));
-        }
-        for p in mask & cur_b {
-            removed.push(pawn_pair_index(perspective, WHITE, sq, BLACK, p));
-        }
-    }
-    for sq in rem_b {
-        cur_b ^= square_bb(sq);
-        let mask = pawn_pair_bb(sq);
-        for p in mask & cur_w {
-            removed.push(pawn_pair_index(perspective, BLACK, sq, WHITE, p));
-        }
-        for p in mask & cur_b {
-            removed.push(pawn_pair_index(perspective, BLACK, sq, BLACK, p));
-        }
-    }
-    for sq in add_w {
-        let mask = pawn_pair_bb(sq);
-        for p in mask & cur_w {
-            added.push(pawn_pair_index(perspective, WHITE, sq, WHITE, p));
-        }
-        for p in mask & cur_b {
-            added.push(pawn_pair_index(perspective, WHITE, sq, BLACK, p));
-        }
-        cur_w |= square_bb(sq);
-    }
-    for sq in add_b {
-        let mask = pawn_pair_bb(sq);
-        for p in mask & cur_w {
-            added.push(pawn_pair_index(perspective, BLACK, sq, WHITE, p));
-        }
-        for p in mask & cur_b {
-            added.push(pawn_pair_index(perspective, BLACK, sq, BLACK, p));
-        }
-        cur_b |= square_bb(sq);
-    }
-}
-
-/// Appends changed piece-square indices (`0..768`) for a single move.
-fn append_changed_psq(
+/// Lists the rows of the piece-square features a move changes, of those of a
+/// block at `weights`.
+fn list_changed_psq_rows(
     perspective: Color,
     dp: &DirtyPiece,
-    removed: &mut PsqIndexList,
-    added: &mut PsqIndexList,
+    weights: *const i8,
+    lists: &mut RowLists,
 ) {
+    let mut push = |sq: Square, pc: Piece, add: bool| {
+        let index = usize::from(psq_index(perspective, sq, pc));
+        lists.push(RowLists::fetched_row(weights, index), add, true);
+    };
     if dp.pc != NO_PIECE {
-        removed.push(psq_index(perspective, dp.from, dp.pc));
+        push(dp.from, dp.pc, false);
         if dp.to != Square::NONE {
-            added.push(psq_index(perspective, dp.to, dp.pc));
+            push(dp.to, dp.pc, true);
         }
     }
     if dp.remove_sq != Square::NONE {
-        removed.push(psq_index(perspective, dp.remove_sq, dp.remove_pc));
+        push(dp.remove_sq, dp.remove_pc, false);
     }
     if dp.add_sq != Square::NONE {
-        added.push(psq_index(perspective, dp.add_sq, dp.add_pc));
+        push(dp.add_sq, dp.add_pc, true);
     }
 }
 
-/// Appends changed threat and pawn-pair indices for a single move.
-fn append_changed_threats_and_pairs(
+/// Lists the rows of the threats and pawn pairs a move changes, of those at
+/// `weights`.
+fn list_changed_threat_rows(
     perspective: Color,
     dirties: &Dirties,
-    removed: &mut ChangedThreatList,
-    added: &mut ChangedThreatList,
+    weights: *const i8,
+    lists: &mut RowLists,
 ) {
-    for &dt in dirties.dirty_threats.iter() {
-        let idx = threat_index(
-            perspective,
-            dt.pc(),
-            dt.pc_sq(),
-            dt.threatened_sq(),
-            dt.threatened_pc(),
+    let mut push = |index: u16, add: bool| {
+        lists.push(
+            RowLists::fetched_row(weights, usize::from(index)),
+            add,
+            true,
         );
-        if dt.add() {
-            added.push(idx);
-        } else {
-            removed.push(idx);
-        }
+    };
+    for dt in &dirties.dirty_threats {
+        let (from, to) = (dt.pc_sq(), dt.threatened_sq());
+        push(
+            threat_index(perspective, dt.pc(), from, to, dt.threatened_pc()),
+            dt.add(),
+        );
     }
-    append_changed_pawn_pairs(perspective, &dirties.dirty_pawn_pairs, removed, added);
+    let pairs = &dirties.dirty_pawn_pairs;
+    for_each_changed_pair(pairs, |(c1, sq1), (c2, sq2), add| {
+        push(pawn_pair_index(perspective, c1, sq1, c2, sq2), add);
+    });
 }
 
-/// The feature transformer of `AntichessNetwork`.
+/// The feature transformer of `AntichessNetwork`. The weights, a row for
+/// each feature, are stored with `WEIGHT_OFFSET`.
 pub struct AntichessFeatureTransformer {
-    pub(crate) biases: Aligned<[i16; HALF_DIMENSIONS]>,
-    pub(crate) threat_weights: Aligned<[i8; THREAT_AND_PAIR_DIMENSIONS * HALF_DIMENSIONS]>,
-    pub(crate) psq_weights: Aligned<[i8; PSQ_DIMENSIONS * HALF_DIMENSIONS]>,
+    biases: Aligned<[i16; HALF_DIMENSIONS]>,
+    threat_weights: Aligned<[i8; THREAT_AND_PAIR_DIMENSIONS * HALF_DIMENSIONS]>,
+    psq_weights: Aligned<[i8; PSQ_DIMENSIONS * HALF_DIMENSIONS]>,
 }
 
 impl AntichessFeatureTransformer {
@@ -502,8 +406,8 @@ impl AntichessFeatureTransformer {
     /// biases for the target's SIMD layout.
     pub fn read_parameters(&mut self, reader: &mut Reader) -> bool {
         reader.read_i16s(&mut self.biases.0);
-        reader.read_i8s(&mut self.threat_weights.0);
-        reader.read_i8s(&mut self.psq_weights.0);
+        reader.read_weights(&mut self.threat_weights.0);
+        reader.read_weights(&mut self.psq_weights.0);
         if !reader.good() {
             return false;
         }
@@ -517,23 +421,19 @@ impl AntichessFeatureTransformer {
         permute(&mut biases, &INVERSE_PACKUS_EPI16_ORDER);
         write_i16s(out, &biases);
 
-        write_i8s(out, &self.threat_weights.0);
-        write_i8s(out, &self.psq_weights.0);
+        write_weights(out, &self.threat_weights.0);
+        write_weights(out, &self.psq_weights.0);
     }
 
     fn permute_biases(&mut self) {
         permute(&mut self.biases.0, &PACKUS_EPI16_ORDER);
     }
 
+    /// The rows of the piece-square features of a block.
     #[inline(always)]
     fn psq_block_weights(&self, block: usize) -> *const i8 {
-        // SAFETY: `block < PSQ_NUM_BLOCKS`.
-        unsafe {
-            self.psq_weights
-                .0
-                .as_ptr()
-                .add(block * PSQ_BLOCK_DIMENSIONS * HALF_DIMENSIONS)
-        }
+        let start = block * PSQ_BLOCK_DIMENSIONS * HALF_DIMENSIONS;
+        self.psq_weights.0[start..][..PSQ_BLOCK_DIMENSIONS * HALF_DIMENSIONS].as_ptr()
     }
 }
 
@@ -541,9 +441,22 @@ impl AntichessFeatureTransformer {
 #[repr(C, align(64))]
 pub struct AntichessAccumulatorState {
     pub accumulation: [[i16; L1]; COLOR_NB],
-    pub computed: [bool; COLOR_NB],
+    // Of the positions the accumulations were computed for, as chess's
+    computed_key: [Key; COLOR_NB],
     pub dirties: Dirties,
     pub block_before: u8,
+}
+
+impl AntichessAccumulatorState {
+    #[inline(always)]
+    fn computed(&self, c: Color) -> bool {
+        self.computed_key[c.idx()] == self.dirties.key
+    }
+
+    #[inline(always)]
+    fn set_computed(&mut self, c: Color) {
+        self.computed_key[c.idx()] = self.dirties.key;
+    }
 }
 
 /// Compact 4-block Finny cache per perspective for Antichess PSQ refreshes.
@@ -590,6 +503,8 @@ impl Caches<AntichessNetwork> for AntichessCaches {
 pub struct AntichessAccumulators {
     accumulators: [AntichessAccumulatorState; Self::MAX_SIZE],
     size: usize,
+    /// The rows of the update at hand, as in the other variants' stack
+    lists: RowLists,
 }
 
 impl AntichessAccumulators {
@@ -603,11 +518,14 @@ impl AntichessAccumulators {
     }
 
     fn reset_root(&mut self) {
+        for st in &mut self.accumulators {
+            st.computed_key = [0; COLOR_NB];
+        }
         let root = &mut self.accumulators[0];
+        root.dirties.key = ROOT_KEY;
         root.dirties.dirty_piece = DirtyPiece::default();
         root.dirties.dirty_threats.clear();
         root.dirties.dirty_pawn_pairs = DirtyPawnPairs::default();
-        root.computed = [false; COLOR_NB];
         root.block_before = 0;
         self.size = 1;
     }
@@ -627,7 +545,7 @@ impl AntichessAccumulators {
     ) {
         let p = perspective.idx();
         let current = self.size - 1;
-        if self.accumulators[current].computed[p] {
+        if self.accumulators[current].computed(perspective) {
             return;
         }
 
@@ -642,7 +560,7 @@ impl AntichessAccumulators {
                 break;
             }
             idx -= 1;
-            if self.accumulators[idx].computed[p] {
+            if self.accumulators[idx].computed(perspective) {
                 can_update = true;
                 break;
             }
@@ -656,41 +574,26 @@ impl AntichessAccumulators {
         // Incrementally step forward from `idx` to `current`.
         let psq_weights = ft.psq_block_weights(current_block as usize);
         let thr_weights = ft.threat_weights.0.as_ptr();
+        let lists = &mut self.lists;
         while idx < current {
             let next = idx + 1;
             let (left, right) = self.accumulators.split_at_mut(next);
             let prev_acc = &left[idx].accumulation[p];
             let next_st = &mut right[0];
 
-            let mut rem_psq = PsqIndexList::new();
-            let mut add_psq = PsqIndexList::new();
-            append_changed_psq(
-                perspective,
-                &next_st.dirties.dirty_piece,
-                &mut rem_psq,
-                &mut add_psq,
-            );
-
-            let mut rem_thr = ChangedThreatList::new();
-            let mut add_thr = ChangedThreatList::new();
-            append_changed_threats_and_pairs(
-                perspective,
-                &next_st.dirties,
-                &mut rem_thr,
-                &mut add_thr,
-            );
-
-            update_tiles(
-                prev_acc,
-                &mut next_st.accumulation[p],
-                rem_psq.as_slice(),
-                add_psq.as_slice(),
-                rem_thr.as_slice(),
-                add_thr.as_slice(),
-                psq_weights,
-                thr_weights,
-            );
-            next_st.computed[p] = true;
+            lists.clear();
+            let dirties = &next_st.dirties;
+            list_changed_psq_rows(perspective, &dirties.dirty_piece, psq_weights, lists);
+            list_changed_threat_rows(perspective, dirties, thr_weights, lists);
+            // SAFETY: two accumulations, and rows of the weights.
+            unsafe {
+                update_accumulator(
+                    prev_acc.as_ptr(),
+                    next_st.accumulation[p].as_mut_ptr(),
+                    lists,
+                );
+            }
+            next_st.set_computed(perspective);
             idx = next;
         }
     }
@@ -709,41 +612,27 @@ impl AntichessAccumulators {
         let entry = &mut caches.entries[block][p];
         let psq_weights = ft.psq_block_weights(block);
 
-        let mut removed = PsqIndexList::new();
-        let mut added = PsqIndexList::new();
+        let lists = &mut self.lists;
 
         let occupied = pos.pieces();
-        let changed = entry.piece_bb ^ occupied;
-        // Pieces removed from previously occupied squares
-        for sq in changed & entry.piece_bb {
-            removed.push(psq_index(perspective, sq, entry.pieces[sq.idx()]));
-            entry.pieces[sq.idx()] = NO_PIECE;
-        }
-        // Pieces added to previously empty squares
-        for sq in changed & occupied {
-            let pc = pos.piece_on(sq);
-            added.push(psq_index(perspective, sq, pc));
-            entry.pieces[sq.idx()] = pc;
-        }
-        // Squares occupied in both whose piece changed
-        for sq in entry.piece_bb & occupied {
-            let new_pc = pos.piece_on(sq);
-            let old_pc = entry.pieces[sq.idx()];
-            if old_pc != new_pc {
-                removed.push(psq_index(perspective, sq, old_pc));
-                added.push(psq_index(perspective, sq, new_pc));
-                entry.pieces[sq.idx()] = new_pc;
+        let changed = get_changed_pieces(&entry.pieces, pos.piece_array());
+        if changed.any() {
+            lists.clear();
+            let mut push = |sq: Square, pc: Piece, add: bool| {
+                let index = usize::from(psq_index(perspective, sq, pc));
+                lists.push(RowLists::fetched_row(psq_weights, index), add, true);
+            };
+            for sq in changed & entry.piece_bb {
+                push(sq, entry.pieces[sq.idx()], false);
             }
-        }
-        entry.piece_bb = occupied;
-
-        if !removed.is_empty() || !added.is_empty() {
-            update_psq_cache_tiles(
-                &mut entry.accumulation,
-                removed.as_slice(),
-                added.as_slice(),
-                psq_weights,
-            );
+            for sq in changed & occupied {
+                push(sq, pos.piece_on(sq), true);
+            }
+            let accumulation = entry.accumulation.as_mut_ptr();
+            // SAFETY: the entry's accumulation, and rows of the weights.
+            unsafe { update_accumulator(accumulation, accumulation, lists) };
+            entry.pieces = *pos.piece_array();
+            entry.piece_bb = occupied;
         }
 
         // Compute active threats + pawn pairs and add onto the cached PSQ sum.
@@ -755,12 +644,19 @@ impl AntichessAccumulators {
             [pos.pieces_cpt(WHITE, PAWN), pos.pieces_cpt(BLACK, PAWN)],
             &mut threats,
         );
+        let thr_weights = ft.threat_weights.0.as_ptr();
+        lists.clear();
+        for &index in &threats {
+            lists.push(RowLists::row(thr_weights, usize::from(index)), true, true);
+        }
 
         let current = self.size - 1;
         let dst = &mut self.accumulators[current].accumulation[p];
-        let thr_weights = ft.threat_weights.0.as_ptr();
-        add_threats_onto_psq(&entry.accumulation, dst, threats.as_slice(), thr_weights);
-        self.accumulators[current].computed[p] = true;
+        // SAFETY: two accumulations, and rows of the weights.
+        unsafe {
+            update_accumulator(entry.accumulation.as_ptr(), dst.as_mut_ptr(), lists);
+        }
+        self.accumulators[current].set_computed(perspective);
     }
 }
 
@@ -779,7 +675,6 @@ impl Accumulators<Antichess> for AntichessAccumulators {
     fn push(&mut self, pos: &Position<Antichess>) -> &mut Dirties {
         debug_assert!(self.size < Self::MAX_SIZE);
         let st = &mut self.accumulators[self.size];
-        st.computed = [false; COLOR_NB];
         st.dirties.dirty_piece = DirtyPiece::default();
         st.dirties.dirty_threats.clear();
         st.dirties.dirty_pawn_pairs = DirtyPawnPairs::default();
@@ -792,71 +687,6 @@ impl Accumulators<Antichess> for AntichessAccumulators {
     fn pop(&mut self) {
         debug_assert!(self.size > 1);
         self.size -= 1;
-    }
-}
-
-/// Applies changed PSQ and threat/pair indices from `src` into `dst`, tile by
-/// tile, reusing `nnue::accumulator`'s SIMD kernels.
-#[allow(clippy::too_many_arguments)]
-fn update_tiles(
-    src: &[i16; L1],
-    dst: &mut [i16; L1],
-    rem_psq: &[u16],
-    add_psq: &[u16],
-    rem_thr: &[u16],
-    add_thr: &[u16],
-    psq_weights: *const i8,
-    thr_weights: *const i8,
-) {
-    for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-        // SAFETY: `j + TILE_HEIGHT <= DIMENSIONS`, weights have full rows.
-        unsafe {
-            let mut acc: Tile = load_tile(j, src.as_ptr());
-            let psq_tile = psq_weights.add(j);
-            let thr_tile = thr_weights.add(j);
-            let odd_rem = apply_features_but_odd::<-1, [u16]>(
-                j, &mut acc, rem_psq, rem_thr, psq_tile, thr_tile,
-            );
-            let odd_add = apply_features_but_odd::<1, [u16]>(
-                j, &mut acc, add_psq, add_thr, psq_tile, thr_tile,
-            );
-            apply_odd_features(&mut acc, odd_rem, odd_add);
-            store_tile(j, dst.as_mut_ptr(), &acc);
-        }
-    }
-}
-
-/// Updates a Finny cache entry's PSQ accumulation in place.
-fn update_psq_cache_tiles(
-    acc_buf: &mut [i16; L1],
-    removed: &[u16],
-    added: &[u16],
-    psq_weights: *const i8,
-) {
-    for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-        // SAFETY: `j + TILE_HEIGHT <= DIMENSIONS`.
-        unsafe {
-            let mut acc: Tile = load_tile(j, acc_buf.as_ptr());
-            apply_changed_features(&mut acc, removed, added, psq_weights.add(j));
-            store_tile(j, acc_buf.as_mut_ptr(), &acc);
-        }
-    }
-}
-
-/// Copies `psq_acc` into `dst` while adding active threat + pawn-pair weights.
-fn add_threats_onto_psq(
-    psq_acc: &[i16; L1],
-    dst: &mut [i16; L1],
-    threats: &[u16],
-    thr_weights: *const i8,
-) {
-    for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-        // SAFETY: `j + TILE_HEIGHT <= DIMENSIONS`.
-        unsafe {
-            let mut acc: Tile = load_tile(j, psq_acc.as_ptr());
-            apply_features::<1>(&mut acc, threats, thr_weights.add(j));
-            store_tile(j, dst.as_mut_ptr(), &acc);
-        }
     }
 }
 
@@ -879,6 +709,8 @@ impl AntichessNetwork {
         assert!((1..=LAYER_STACKS).contains(&stored_stacks));
         // SAFETY: zero bytes make a valid network before initializing stack maps.
         let mut net = unsafe { LargePageBox::<AntichessNetwork>::zeroed() };
+        net.feature_transformer.threat_weights.0.fill(WEIGHT_OFFSET);
+        net.feature_transformer.psq_weights.0.fill(WEIGHT_OFFSET);
         net.stored_layer_stacks = stored_stacks;
         for i in 0..RAW_LAYER_STACKS {
             let mapped = (i % stored_stacks) as u16;
@@ -1130,10 +962,10 @@ mod tests {
             *b = ((rng.rand64() % 33) as i16) - 16;
         }
         for w in &mut net.feature_transformer.threat_weights.0 {
-            *w = ((rng.rand64() % 17) as i8) - 8;
+            *w = (((rng.rand64() % 17) as i8) - 8) ^ WEIGHT_OFFSET;
         }
         for w in &mut net.feature_transformer.psq_weights.0 {
-            *w = ((rng.rand64() % 17) as i8) - 8;
+            *w = (((rng.rand64() % 17) as i8) - 8) ^ WEIGHT_OFFSET;
         }
         net.feature_transformer.permute_biases();
 
@@ -1235,6 +1067,42 @@ mod tests {
         }
     }
 
+    /// As chess's stack, but for its evaluation of a side at a time.
+    #[test]
+    fn accumulations_last_until_another_position_or_a_reset() {
+        let network = AntichessNetwork::zeroed_with_stacks(1);
+        let mut caches = AntichessCaches::new(Some(&network));
+        let mut stack = AntichessAccumulators::new_stack();
+        let mut pos = Position::<Antichess>::new();
+        let computed =
+            |stack: &AntichessAccumulators| [WHITE, BLACK].map(|c| stack.latest().computed(c));
+
+        // Whether a move's state is computed before White's side of it is
+        // evaluated, if it is
+        let mut visit = |stack: &mut AntichessAccumulators, uci: &str, evaluate: bool| {
+            let m = crate::uci::to_move(&pos, uci);
+            pos.make_move(m, stack.push(&pos));
+            let before = computed(stack);
+            if evaluate {
+                stack.evaluate_perspective(&network.feature_transformer, &pos, &mut caches, WHITE);
+                assert_eq!(computed(stack), [true, before[1]], "{uci}");
+            }
+            pos.undo_move(m);
+            stack.pop();
+            before
+        };
+
+        assert_eq!(computed(&stack), [false; 2]);
+        assert_eq!(visit(&mut stack, "e2e4", true), [false; 2]);
+        assert_eq!(visit(&mut stack, "d2d4", false), [false; 2]);
+        assert_eq!(visit(&mut stack, "e2e4", false), [true, false]);
+        assert_eq!(visit(&mut stack, "d2d4", true), [false; 2]);
+        assert_eq!(visit(&mut stack, "e2e4", false), [false; 2]);
+        stack.reset();
+        assert_eq!(computed(&stack), [false; 2]);
+        assert_eq!(visit(&mut stack, "d2d4", false), [false; 2]);
+    }
+
     #[test]
     fn accumulators_match_fresh_ones_along_a_search_like_walk() {
         // A search evaluates only some of its nodes, undoes moves and plays
@@ -1250,10 +1118,10 @@ mod tests {
             *b = ((rng.rand64() % 33) as i16) - 16;
         }
         for w in &mut net.feature_transformer.threat_weights.0 {
-            *w = ((rng.rand64() % 17) as i8) - 8;
+            *w = (((rng.rand64() % 17) as i8) - 8) ^ WEIGHT_OFFSET;
         }
         for w in &mut net.feature_transformer.psq_weights.0 {
-            *w = ((rng.rand64() % 17) as i8) - 8;
+            *w = (((rng.rand64() % 17) as i8) - 8) ^ WEIGHT_OFFSET;
         }
         let ft = &net.feature_transformer;
 

@@ -5,9 +5,10 @@
 # of every ARCH of Stockfish's releases that the Makefile takes and runs the
 # fastest the processor has. The binaries embed no network and the archives
 # carry none: the release `networks` has every variant's, chess's included.
-# On Linux x86-64, BOLT lays out the code of every build the runner's
-# processor has, as `make bolt` does; the log names them. On macOS Apple
-# silicon, `make pgo` builds with LLVM PGO over the variants' benches.
+# On Linux x86-64, `make bolt` has BOLT lay out the code by a profile of the
+# variants' benches. On Linux ARM and macOS, `make pgo` has LLVM optimize it
+# by one, which is untested on Windows. Both take every build of a universal
+# binary that the runner's processor has; the log names them.
 name: release
 on:
   push:
@@ -32,10 +33,10 @@ jobs:
         # The Linux binaries need glibc 2.34 or later, whichever Ubuntu
         # builds them.
         include:
-          - { os: ubuntu-24.04, name: linux-x86-64, arch: x86-64-universal, bolt: true }
-          - { os: ubuntu-24.04-arm, name: linux-arm64, arch: arm64-universal }
-          - { os: windows-latest, name: windows-x86-64, arch: x86-64-universal }
-          - { os: macos-latest, name: macos-apple-silicon, arch: apple-silicon, pgo: true }
+          - { os: ubuntu-24.04, name: linux-x86-64, arch: x86-64-universal, make: bolt }
+          - { os: ubuntu-24.04-arm, name: linux-arm64, arch: arm64-universal, make: pgo }
+          - { os: windows-latest, name: windows-x86-64, arch: x86-64-universal, make: build }
+          - { os: macos-latest, name: macos-apple-silicon, arch: apple-silicon, make: pgo }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -45,24 +46,21 @@ jobs:
       - name: The pinned toolchain
         run: |
           extra=()
-          if [ "${{ matrix.pgo }}" = true ]; then extra+=(--component llvm-tools); fi
+          if [ "${{ matrix.make }}" = pgo ]; then extra+=(--component llvm-tools); fi
           rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" \
             --profile minimal "${extra[@]}"
       - name: make, where Windows lacks it
         if: runner.os == 'Windows'
         run: command -v make || choco install make --no-progress -y
       - name: LLVM's BOLT, where the build is laid out by it
-        if: matrix.bolt
+        if: matrix.make == 'bolt'
         run: sudo apt-get update && sudo apt-get install -y bolt-20
-      - run: |
-          target=build
-          if [ "${{ matrix.bolt }}" = true ]; then target=bolt; elif [ "${{ matrix.pgo }}" = true ]; then target=pgo; fi
-          make -j4 "$target" ARCH=${{ matrix.arch }}
-      - name: The processor, and the builds BOLT laid out by their benches
-        if: matrix.bolt
+      - run: make -j4 ${{ matrix.make }} ARCH=${{ matrix.arch }}
+      - name: The processor, and the builds with a profile of their benches
+        if: runner.os == 'Linux'
         run: |
-          grep -m1 "model name" /proc/cpuinfo
-          ls target/${{ matrix.arch }}-bolt | sed -n 's/-chess\.txt$//p'
+          lscpu | grep "Model name"
+          ls target/${{ matrix.arch }}-${{ matrix.make }} | sed -n 's/-chess\.txt$//p'
       - name: The variants' networks, for the benches
         run: make net
       - name: The binary's name
@@ -88,7 +86,7 @@ jobs:
             if [ -n "$build" ] && ! VARIFISH_ARCH=$build ./"$exe" quit > /dev/null 2>&1; then
               echo "$build: not on this processor"; continue
             fi
-            bench "$build" chess 2812857
+            bench "$build" chess 2753196
             bench "$build" atomic 693770
             bench "$build" 3check 420780
             bench "$build" crazyhouse 665932
@@ -107,4 +105,5 @@ jobs:
             tar -czf "$name.tar.gz" "$name"
             echo "archive=$name.tar.gz" >> "$GITHUB_ENV"
           fi
-      - run: gh release upload "$GITHUB_REF_NAME" "$archive"
+      # A job that runs again replaces its archive in the draft.
+      - run: gh release upload "$GITHUB_REF_NAME" "$archive" --clobber

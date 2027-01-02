@@ -126,7 +126,6 @@ fn check_position(pos: &mut Position, sk: &SkAntichess) {
             st.non_pawn_key,
             st.material_key,
             st.non_pawn_material,
-            st.piece_placement,
         ),
         (
             new.key,
@@ -135,7 +134,6 @@ fn check_position(pos: &mut Position, sk: &SkAntichess) {
             new.non_pawn_key,
             new.material_key,
             new.non_pawn_material,
-            new.piece_placement,
         ),
         "{fen}"
     );

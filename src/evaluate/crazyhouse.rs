@@ -3,8 +3,8 @@
 //! plus a symmetric pocket material bonus.
 
 use crate::evaluate::{evaluate_with_chess_bootstrap, trace_with_chess_bootstrap};
-use crate::nnue::accumulator::{AccumulatorCaches, AccumulatorStack};
-use crate::nnue::crazyhouse::CrazyhouseNetwork;
+use crate::nnue::accumulator::AccumulatorStack;
+use crate::nnue::crazyhouse::{CrazyhouseCaches, CrazyhouseNetwork};
 use crate::nnue::eval_file::{Networks, UseNnue};
 use crate::position::{HAND_TYPES, Position};
 use crate::types::*;
@@ -34,7 +34,7 @@ pub fn evaluate(
     networks: &Networks,
     pos: &Position<Crazyhouse>,
     accumulators: &mut AccumulatorStack,
-    caches: &mut AccumulatorCaches,
+    caches: &mut CrazyhouseCaches,
     use_nnue: UseNnue,
 ) -> Value {
     debug_assert!(pos.checkers().is_empty());

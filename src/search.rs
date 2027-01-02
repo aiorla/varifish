@@ -28,9 +28,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bitboard::{Bitboard, pawn_single_push_bb};
 use crate::history::{
-    CORRECTION_HISTORY_LIMIT, Fill, FillShared, LOW_PLY_HISTORY_SIZE, PieceToHistory,
-    SharedHistories, TTMoveHistory, WorkerHistories, capture_entry_index,
-    continuation_correction_index, continuation_index, piece_to_index,
+    CORRECTION_HISTORY_LIMIT, Fill, FillShared, LOW_PLY_HISTORY_SIZE, SharedHistories,
+    TTMoveHistory, WorkerHistories, capture_entry_index, continuation_correction_index,
+    continuation_index, piece_to_index,
 };
 use crate::memory::LargePageBox;
 use crate::misc::{
@@ -418,7 +418,7 @@ impl RootMove {
     }
 
     pub fn is_exact_loss(&self) -> bool {
-        self.score != -VALUE_INFINITE && is_loss(self.score) && !self.is_inexact()
+        is_loss(self.score) && !self.is_inexact()
     }
 
     // Search all wins together and all losses together, even when their
@@ -920,7 +920,6 @@ pub struct SearchManager<V: Variant> {
 
     pub iter_value: [Value; 4],
     pub previous_time_reduction: f64,
-    pub best_previous_score: Value,
     pub best_previous_average_score: Value,
     pub stop_on_ponderhit: bool,
 
@@ -943,7 +942,6 @@ impl<V: Variant> SearchManager<V> {
             calls_cnt: 0,
             iter_value: [VALUE_ZERO; 4],
             previous_time_reduction: 0.85,
-            best_previous_score: VALUE_INFINITE,
             best_previous_average_score: VALUE_INFINITE,
             stop_on_ponderhit: false,
             updates: UpdateContext::default(),
@@ -1072,7 +1070,9 @@ impl<V: Variant> SearchManager<V> {
                     rm.pv.truncate(1);
                 }
                 let time_abort = extension_time_abort::<V>(options, limits, multi_pv, &sh.stop);
-                extend_mate_pv(V::tables(&sh.tablebases), pos, &mut rm.pv, v, &time_abort);
+                let tables = V::tables(&sh.tablebases);
+                let rule50 = options.syzygy.rule50;
+                extend_mate_pv(tables, pos, &mut rm.pv, v, rule50, &time_abort);
             }
 
             let pv_moves = if use_previous_score {
@@ -1157,6 +1157,7 @@ fn extend_mate_pv<V: Variant>(
     pos: &mut Position<V>,
     pv: &mut Vec<Move>,
     v: Value,
+    rule50: bool,
     time_abort: &dyn Fn() -> bool,
 ) {
     let plies = plies_to_mate(v) as usize;
@@ -1172,9 +1173,11 @@ fn extend_mate_pv<V: Variant>(
         let moves = MoveList::new::<ALL>(pos);
         let next = moves.iter().copied().find(|&m| {
             pos.make_move(m, &mut scratch);
-            let told = tables.probe_dtw(pos, ply, false);
+            // The 50-move rule may delay it.
+            let by_rule = rule50.then(|| tables.probe_by_rule(pos, ply)).flatten();
+            let told = by_rule.or_else(|| Some(tables.probe_dtw(pos, ply, false)?.0));
             pos.undo_move(m);
-            told.map(|(value, _)| value) == mate
+            told == mate
         });
         let Some(m) = next else {
             break;
@@ -1760,12 +1763,10 @@ impl<V: Variant> Worker<V> {
 
             // Aborted (d1) searches may lead to inexact win (or loss)
             // scores.
-            let best_thread_decisive = best_thread_move.score != -VALUE_INFINITE
-                && is_decisive(best_thread_move.score)
-                && !best_thread_move.inexact;
-            let new_thread_decisive = new_thread_move.score != -VALUE_INFINITE
-                && is_decisive(new_thread_move.score)
-                && !new_thread_move.inexact;
+            let best_thread_decisive =
+                is_decisive(best_thread_move.score) && !best_thread_move.inexact;
+            let new_thread_decisive =
+                is_decisive(new_thread_move.score) && !new_thread_move.inexact;
 
             if best_thread_decisive {
                 // Make sure we pick the shortest mate / TB conversion.
@@ -1779,7 +1780,8 @@ impl<V: Variant> Worker<V> {
                     best_thread = i;
                 }
             } else if new_thread_decisive
-                || (!is_loss(new_thread_move.score)
+                || (new_thread_move.score != -VALUE_INFINITE
+                    && !is_loss(new_thread_move.score)
                     && (new_thread_move_vote > best_thread_move_vote
                         || (new_thread_move_vote == best_thread_move_vote
                             && new_thread_move.pv_len > best_thread_move.pv_len)))
@@ -1812,14 +1814,6 @@ impl<V: Variant> Worker<V> {
         self.stack.0 = [Stack::default(); 256];
         for i in 1..=ROOT_SS {
             self.stack[ROOT_SS - i].static_eval = VALUE_NONE;
-        }
-
-        if let Some(manager) = self.manager.as_deref_mut() {
-            if manager.best_previous_score == VALUE_INFINITE {
-                manager.iter_value = [VALUE_ZERO; 4];
-            } else {
-                manager.iter_value = [manager.best_previous_score; 4];
-            }
         }
 
         let mut multi_pv = self.options.multi_pv;
@@ -1948,8 +1942,7 @@ impl<V: Variant> Worker<V> {
                 self.pv_idx += 1;
             }
 
-            let forgotten_mate = last_best_move_score != -VALUE_INFINITE
-                && is_mate_or_mated(last_best_move_score)
+            let forgotten_mate = is_mate_or_mated(last_best_move_score)
                 && (self.root_moves[0].score.abs() < last_best_move_score.abs()
                     || self.root_moves[0].is_inexact());
 
@@ -2119,7 +2112,20 @@ impl<V: Variant> Worker<V> {
                 }
             }
 
-            self.main_manager().iter_value[iter_idx] = self.root_moves[0].score;
+            // Check movetime here as well: extending a tablebase PV takes
+            // time but no nodes, so check_time() may notice the limit several
+            // iterations late.
+            let movetime = self.limits.movetime;
+            let best_score = self.root_moves[0].score;
+            let manager = self.main_manager();
+            if movetime != 0
+                && !sh.ponder.load(Relaxed)
+                && manager.tm.elapsed(|| manager.nodes_searched()) >= movetime
+            {
+                sh.stop.store(true, Relaxed);
+            }
+
+            manager.iter_value[iter_idx] = best_score;
             iter_idx = (iter_idx + 1) & 3;
         }
 
@@ -2149,10 +2155,7 @@ impl<V: Variant> Worker<V> {
 
                 // Make sure we do not show an exact and too short mated-in score
                 if rm.score == -VALUE_INFINITE {
-                    if rm.previous_score != -VALUE_INFINITE
-                        && is_loss(rm.previous_score)
-                        && rm.previous_score < best_score
-                    {
+                    if is_loss(rm.previous_score) && rm.previous_score < best_score {
                         rm.score = rm.previous_score;
                         rm.uci_score = rm.previous_score;
                         rm.pv.clone_from(&rm.previous_pv);
@@ -2626,10 +2629,8 @@ impl<V: Variant> Worker<V> {
                         && pos.legal(tt_data.mv)
                         && !is_decisive(tt_data.value)
                     {
-                        pos.make_move(tt_data.mv, &mut self.scratch);
-                        let next_pos_key = pos.key();
+                        let next_pos_key = pos.key_after(tt_data.mv, &mut self.scratch);
                         let (_, tt_data_next, _) = sh.tt.probe(next_pos_key);
-                        pos.undo_move(tt_data.mv);
 
                         // Check that the ttValue after the tt move would also
                         // trigger a cutoff
@@ -2685,7 +2686,7 @@ impl<V: Variant> Worker<V> {
                         bound,
                         (MAX_PLY - 1).min(depth + 6),
                         Move::none(),
-                        VALUE_NONE,
+                        unadjusted_static_eval,
                         sh.tt.generation(),
                     );
                     return value;
@@ -2701,7 +2702,7 @@ impl<V: Variant> Worker<V> {
                         BOUND_EXACT,
                         (MAX_PLY - 1).min(depth + 6),
                         Move::none(),
-                        VALUE_NONE,
+                        unadjusted_static_eval,
                         sh.tt.generation(),
                     );
                     return mate;
@@ -2842,6 +2843,7 @@ impl<V: Variant> Worker<V> {
             let prob_cut_beta = beta + 242 - 66 * improving as i32;
             if !V::ANTICHESS
                 && depth >= 3
+                && beta != VALUE_INFINITE
                 && !is_decisive(beta)
                 && !(is_valid(tt_data.value) && tt_data.value < prob_cut_beta)
             {
@@ -2851,7 +2853,6 @@ impl<V: Variant> Worker<V> {
                     pos,
                     tt_data.mv,
                     prob_cut_beta - self.stack[ss].static_eval,
-                    &sh.histories,
                 );
                 let prob_cut_depth = depth - if improving { 5 } else { 3 };
 
@@ -2870,7 +2871,7 @@ impl<V: Variant> Worker<V> {
                     let capture = pos.capture_stage(mv);
                     debug_assert!(capture);
 
-                    self.do_move(sh, pos, mv, pos.gives_check(mv), capture, ss);
+                    self.do_move(sh, pos, mv, V::gives_check(pos, mv), capture, ss);
                     // Perform a preliminary qsearch to verify that the move
                     // holds
                     let mut value = -self.qsearch::<NON_PV>(
@@ -2932,22 +2933,10 @@ impl<V: Variant> Worker<V> {
             return prob_cut_beta;
         }
 
-        let cont_hist: [&PieceToHistory; 6] = [
-            sh.histories
-                .continuation(self.stack[ss - 1].continuation_history),
-            sh.histories
-                .continuation(self.stack[ss - 2].continuation_history),
-            sh.histories
-                .continuation(self.stack[ss - 3].continuation_history),
-            sh.histories
-                .continuation(self.stack[ss - 4].continuation_history),
-            sh.histories
-                .continuation(self.stack[ss - 5].continuation_history),
-            sh.histories
-                .continuation(self.stack[ss - 6].continuation_history),
-        ];
+        let continuation = [1, 2, 3, 4, 5, 6].map(|i| self.stack[ss - i].continuation_history);
+        let cont_hist = [continuation[0], continuation[1]].map(|i| sh.histories.continuation(i));
 
-        let mut mp = MovePicker::new(pos, tt_data.mv, depth, cont_hist, ply);
+        let mut mp = MovePicker::new(pos, tt_data.mv, depth, continuation, ply);
 
         // In Antichess, a node's only capture is a forced move: it is
         // extended, as in Fairy-Stockfish, so that forced lines cost no depth.
@@ -3000,7 +2989,7 @@ impl<V: Variant> Worker<V> {
             let mut extension = 0;
             let capture = pos.capture_stage(mv);
             let moved_piece = pos.moved_piece(mv);
-            let gives_check = pos.gives_check(mv);
+            let gives_check = V::gives_check(pos, mv);
 
             // Calculate new depth for this move
             let mut new_depth = depth - 1;
@@ -3032,6 +3021,7 @@ impl<V: Variant> Worker<V> {
             // as Fairy-Stockfish does.
             if !root_node
                 && (V::ANTICHESS || pos.non_pawn_material(us) != 0)
+                && best_value != -VALUE_INFINITE
                 && !is_loss(best_value)
             {
                 // Skip quiet moves if movecount exceeds our threshold
@@ -3284,7 +3274,7 @@ impl<V: Variant> Worker<V> {
                 // Decrease/increase reduction for moves with a good/bad history
                 r -= self.stack[ss].stat_score * 429 / 4096;
 
-                if !capture && !is_decisive(alpha) {
+                if !capture && alpha != -VALUE_INFINITE && !is_decisive(alpha) {
                     r += 3 * atomic::futility_unscaled::<V>(alpha - eval).clamp(-64, 96);
                 }
 
@@ -3491,7 +3481,11 @@ impl<V: Variant> Worker<V> {
         );
 
         // Adjust best value for fail high cases
-        if !is_decisive(best_value) && best_value > beta && !is_decisive(alpha) {
+        if !is_decisive(best_value)
+            && best_value > beta
+            && alpha != -VALUE_INFINITE
+            && !is_decisive(alpha)
+        {
             best_value = (best_value * depth + beta) / (depth + 1);
         }
 
@@ -3550,24 +3544,37 @@ impl<V: Variant> Worker<V> {
             // scaledBonus ranges from 0 to roughly 2.3M, overflows happen for
             // multipliers larger than 900
             let scaled_bonus = (148 * depth - 83).min(1217) * bonus_scale;
+            let prev_pc = pos.piece_on(prev_sq);
 
-            self.update_continuation_histories(
-                sh,
-                ss - 1,
-                pos.piece_on(prev_sq),
-                prev_sq,
-                scaled_bonus * 286 / 16384,
-            );
+            // Without a bonus only the entry with the constant of its own
+            // changes. The others stay as they are, and what is not written
+            // stays in the caches of the other threads.
+            if scaled_bonus == 0 {
+                let before = &self.stack[ss - 2];
+                if before.current_move.is_ok() {
+                    sh.histories.continuation(before.continuation_history)
+                        [piece_to_index(prev_pc, prev_sq)]
+                    .update(73);
+                }
+            } else {
+                self.update_continuation_histories(
+                    sh,
+                    ss - 1,
+                    prev_pc,
+                    prev_sq,
+                    scaled_bonus * 286 / 16384,
+                );
 
-            self.hist.main_history[(!us).idx()][prev_move.raw() as usize]
-                .update(scaled_bonus * 212 / 32768);
+                self.hist.main_history[(!us).idx()][prev_move.raw() as usize]
+                    .update(scaled_bonus * 212 / 32768);
 
-            if pos.piece_on(prev_sq).type_of() != PAWN
-                && prev_move.type_of() != PROMOTION
-                && !(V::ANTICHESS && prev_move.is_king_promotion())
-            {
-                sh.histories.pawn_entry(pos)[piece_to_index(pos.piece_on(prev_sq), prev_sq)]
-                    .update(scaled_bonus * 329 / 8192);
+                if prev_pc.type_of() != PAWN
+                    && prev_move.type_of() != PROMOTION
+                    && !(V::ANTICHESS && prev_move.is_king_promotion())
+                {
+                    sh.histories.pawn_entry(pos)[piece_to_index(prev_pc, prev_sq)]
+                        .update(scaled_bonus * 329 / 8192);
+                }
             }
         }
         // Bonus for the prior capture that caused the fail low
@@ -3861,9 +3868,7 @@ impl<V: Variant> Worker<V> {
         }
 
         if !V::ANTICHESS || antichess_search {
-            let cont_hist = sh
-                .histories
-                .continuation(self.stack[ss - 1].continuation_history);
+            let continuation = self.stack[ss - 1].continuation_history;
 
             let prev_move = self.stack[ss - 1].current_move;
             let prev_sq = if prev_move.is_ok() {
@@ -3876,7 +3881,7 @@ impl<V: Variant> Worker<V> {
             // prepare to search the moves. We presently use two stages of move
             // generator in quiescence search: captures, or evasions only when in
             // check.
-            let mut mp = MovePicker::new(pos, tt_data.mv, DEPTH_QS, [cont_hist; 6], ply);
+            let mut mp = MovePicker::new(pos, tt_data.mv, DEPTH_QS, [continuation; 6], ply);
 
             // Step 5. Loop through all legal moves until no moves remain or a
             // beta cutoff occurs.
@@ -3888,7 +3893,7 @@ impl<V: Variant> Worker<V> {
 
                 debug_assert!(mv.is_ok());
 
-                let gives_check = pos.gives_check(mv);
+                let gives_check = V::gives_check(pos, mv);
                 let capture = pos.capture_stage(mv);
 
                 move_count += 1;
@@ -3903,10 +3908,11 @@ impl<V: Variant> Worker<V> {
                 }
 
                 // Step 6. Pruning
-                if !V::ANTICHESS && !is_loss(best_value) {
+                if !V::ANTICHESS && best_value != -VALUE_INFINITE && !is_loss(best_value) {
                     // Futility pruning and moveCount pruning
                     if !gives_check
                         && mv.to_sq() != prev_sq
+                        && futility_base != -VALUE_INFINITE
                         && !is_loss(futility_base)
                         && (!V::ATOMIC || atomic::capture_futility_eligible(pos, mv))
                     {
@@ -4304,7 +4310,7 @@ fn report_best<V: Variant>(
     best_is_main: bool,
     mut uci_pv_sent: bool,
 ) {
-    manager.best_previous_score = best.root_moves[0].score;
+    manager.iter_value = [best.root_moves[0].score; 4];
     manager.best_previous_average_score = best.root_moves[0].average_score;
 
     if best.root_moves[0].pv.len() == 1

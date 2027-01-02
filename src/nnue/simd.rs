@@ -59,11 +59,6 @@ mod platform {
     }
 
     #[inline(always)]
-    pub fn vec_sub_16(a: VecT, b: VecT) -> VecT {
-        unsafe { _mm512_sub_epi16(a, b) }
-    }
-
-    #[inline(always)]
     pub fn vec_mulhi_16(a: VecT, b: VecT) -> VecT {
         unsafe { _mm512_mulhi_epi16(a, b) }
     }
@@ -93,11 +88,6 @@ mod platform {
         unsafe { _mm512_slli_epi16::<B>(a) }
     }
 
-    #[inline(always)]
-    pub fn vec_srai_16<const B: u32>(a: VecT) -> VecT {
-        unsafe { _mm512_srai_epi16::<B>(a) }
-    }
-
     /// Inverse permuted at load time
     #[inline(always)]
     pub fn vec_packus_16(a: VecT, b: VecT) -> VecT {
@@ -105,8 +95,8 @@ mod platform {
     }
 
     #[inline(always)]
-    pub fn vec_set_8(a: i8) -> VecT {
-        unsafe { _mm512_set1_epi8(a) }
+    pub fn vec_broadcast_32(a: i32) -> VecT {
+        unsafe { _mm512_set1_epi32(a) }
     }
 
     #[inline(always)]
@@ -122,11 +112,6 @@ mod platform {
     #[inline(always)]
     pub fn vec_maddubs_16(a: VecT, b: VecT) -> VecT {
         unsafe { _mm512_maddubs_epi16(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn vec_xor(a: VecT, b: VecT) -> VecT {
-        unsafe { _mm512_xor_si512(a, b) }
     }
 }
 
@@ -151,11 +136,6 @@ mod platform {
     #[inline(always)]
     pub fn vec_add_16(a: VecT, b: VecT) -> VecT {
         unsafe { _mm256_add_epi16(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn vec_sub_16(a: VecT, b: VecT) -> VecT {
-        unsafe { _mm256_sub_epi16(a, b) }
     }
 
     #[inline(always)]
@@ -188,11 +168,6 @@ mod platform {
         unsafe { _mm256_slli_epi16::<B>(a) }
     }
 
-    #[inline(always)]
-    pub fn vec_srai_16<const B: i32>(a: VecT) -> VecT {
-        unsafe { _mm256_srai_epi16::<B>(a) }
-    }
-
     /// Inverse permuted at load time
     #[inline(always)]
     pub fn vec_packus_16(a: VecT, b: VecT) -> VecT {
@@ -200,8 +175,8 @@ mod platform {
     }
 
     #[inline(always)]
-    pub fn vec_set_8(a: i8) -> VecT {
-        unsafe { _mm256_set1_epi8(a) }
+    pub fn vec_broadcast_32(a: i32) -> VecT {
+        unsafe { _mm256_set1_epi32(a) }
     }
 
     #[inline(always)]
@@ -217,11 +192,6 @@ mod platform {
     #[inline(always)]
     pub fn vec_maddubs_16(a: VecT, b: VecT) -> VecT {
         unsafe { _mm256_maddubs_epi16(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn vec_xor(a: VecT, b: VecT) -> VecT {
-        unsafe { _mm256_xor_si256(a, b) }
     }
 
     /// The i32 lanes greater than zero, a bit each.
@@ -259,6 +229,7 @@ mod platform {
         unsafe { _mm_add_epi16(a, b) }
     }
 
+    #[cfg(not(use_ssse3))]
     #[inline(always)]
     pub fn vec_sub_16(a: VecT, b: VecT) -> VecT {
         unsafe { _mm_sub_epi16(a, b) }
@@ -294,12 +265,6 @@ mod platform {
         unsafe { _mm_slli_epi16::<B>(a) }
     }
 
-    #[cfg(use_ssse3)]
-    #[inline(always)]
-    pub fn vec_srai_16<const B: i32>(a: VecT) -> VecT {
-        unsafe { _mm_srai_epi16::<B>(a) }
-    }
-
     #[inline(always)]
     pub fn vec_packus_16(a: VecT, b: VecT) -> VecT {
         super::mm_packus_epi16(a, b)
@@ -307,8 +272,8 @@ mod platform {
 
     #[cfg(use_ssse3)]
     #[inline(always)]
-    pub fn vec_set_8(a: i8) -> VecT {
-        unsafe { _mm_set1_epi8(a) }
+    pub fn vec_broadcast_32(a: i32) -> VecT {
+        unsafe { _mm_set1_epi32(a) }
     }
 
     #[inline(always)]
@@ -325,12 +290,6 @@ mod platform {
     #[inline(always)]
     pub fn vec_maddubs_16(a: VecT, b: VecT) -> VecT {
         unsafe { _mm_maddubs_epi16(a, b) }
-    }
-
-    #[cfg(use_ssse3)]
-    #[inline(always)]
-    pub fn vec_xor(a: VecT, b: VecT) -> VecT {
-        unsafe { _mm_xor_si128(a, b) }
     }
 
     /// The i32 lanes greater than zero, a bit each.
@@ -362,11 +321,6 @@ mod platform {
     #[inline(always)]
     pub fn vec_add_16(a: VecT, b: VecT) -> VecT {
         unsafe { vaddq_s16(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn vec_sub_16(a: VecT, b: VecT) -> VecT {
-        unsafe { vsubq_s16(a, b) }
     }
 }
 
@@ -603,7 +557,11 @@ pub fn m256_hadd(sum: __m256i, bias: i32) -> i32 {
 #[cfg(use_avx2)]
 #[inline(always)]
 pub fn m256_add_dpbusd_epi32(acc: &mut __m256i, a: __m256i, b: __m256i) {
-    #[cfg(use_vnni)]
+    #[cfg(use_avxvnni)]
+    unsafe {
+        *acc = _mm256_dpbusd_avx_epi32(*acc, a, b);
+    }
+    #[cfg(all(use_vnni, not(use_avxvnni)))]
     unsafe {
         *acc = _mm256_dpbusd_epi32(*acc, a, b);
     }

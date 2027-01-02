@@ -752,8 +752,8 @@ mod tests {
     }
 
     const NETWORK_INFO: &str = concat!(
-        "info string NNUE evaluation using chess-c4ea7c94357a.nnue \
-         (135MiB, (131952, 1024, 32, 32, 1))\n",
+        "info string NNUE evaluation using chess-36f9fbc7c134.nnue \
+         (141MiB, (131952, 1024, 32, 32, 1))\n",
         replica!()
     );
 
@@ -877,12 +877,12 @@ mod tests {
                 "readyok\n{}\
                  info string ERROR: Network evaluation parameters compatible with the engine \
                  must be available.\n\
-                 info string ERROR: The network file chess-c4ea7c94357a.nnue was not loaded \
+                 info string ERROR: The network file chess-36f9fbc7c134.nnue was not loaded \
                  successfully.\n\
                  info string ERROR: The UCI option EvalFile might need to specify the full \
                  path, including the directory name, to the network file.\n\
                  info string ERROR: The default net can be downloaded from: \
-                 https://github.com/aiorla/varifish/releases/download/networks/chess-c4ea7c94357a.nnue\n\
+                 https://github.com/aiorla/varifish/releases/download/networks/chess-36f9fbc7c134.nnue\n\
                  info string ERROR: The engine will be terminated now.\n",
                 go_info(1)
             )
@@ -969,6 +969,25 @@ mod tests {
         let nodes = second.split(" nodes ").nth(1).unwrap();
         let nodes: u64 = nodes.split(' ').next().unwrap().parse().unwrap();
         assert!(nodes < 10, "{out}");
+    }
+
+    /// The search ends with the iteration that reaches movetime, however few
+    /// nodes the next ones take. A bare king's moves take one each.
+    #[test]
+    fn movetime_holds_after_every_iteration() {
+        let out = search(&[
+            "setoption name nodestime value 1",
+            "ucinewgame",
+            "position startpos",
+            "go movetime 100",
+        ]);
+        let mut nodes = Vec::new();
+        for info in out.split(" nodes ").skip(1) {
+            nodes.push(info.split(' ').next().unwrap().parse::<u64>().unwrap());
+        }
+        nodes.dedup();
+        let (last, before) = nodes.split_last().unwrap();
+        assert!(*last >= 100 && before.iter().all(|&n| n < 100), "{out}");
     }
 
     /// The info lines and the best move of a search's output.
@@ -1253,7 +1272,7 @@ mod tests {
     const ATOMIC_NETWORK_INFO: &str = concat!(
         "info string NNUE evaluation using Atomic \
          FullThreats+PP_3Wide+K32H3 SFNNv20 \
-         atomic-73d9477660ed.nnue (128MiB, (131952, 1024, 32, 32, 1))\n",
+         atomic-73d9477660ed.nnue (135MiB, (131952, 1024, 32, 32, 1))\n",
         replica!()
     );
 
@@ -1493,7 +1512,7 @@ mod tests {
         assert!(err.contains("\nPosition: 19/19 ("), "{err}");
         assert_eq!(out.matches(" SFNNv20 embedded.nnue (").count(), 20, "{out}");
         assert!(
-            out.contains("The network file chess-c4ea7c94357a.nnue was not loaded"),
+            out.contains("The network file chess-36f9fbc7c134.nnue was not loaded"),
             "{out}"
         );
     }
@@ -1725,8 +1744,13 @@ mod tests {
 
     /// The output of an Antichess search with varibases' tables of two pieces.
     fn search_with_distances(options: &[&str], position: &str, go: &str) -> String {
+        search_with_kinds(&[Kind::Wdl, Kind::Dtw], options, position, go)
+    }
+
+    /// The same with these kinds of tables.
+    fn search_with_kinds(kinds: &[Kind], options: &[&str], position: &str, go: &str) -> String {
         let dir = crate::misc::test_directory("varibases-uci");
-        crate::varibases::tests::SOLVED.write(&dir, &[Kind::Wdl, Kind::Dtw]);
+        crate::varibases::tests::SOLVED.write(&dir, kinds);
         let path = format!("setoption name SyzygyPath value {}", dir.display());
         let mut commands = vec!["setoption name UCI_Variant value antichess", &path];
         commands.extend(options);
@@ -1817,6 +1841,25 @@ mod tests {
         assert!(!search(&[], &twice));
     }
 
+    /// The other two kinds of tables tell at once what stands: here the mate, as the
+    /// pawn has to move in time. The lengths alone leave that to a search.
+    #[test]
+    fn every_kind_of_table_gives_a_late_mate() {
+        const KINDS: [Kind; 4] = [Kind::Wdl, Kind::Dtw, Kind::Dtz, Kind::Dtw50];
+        let search = |kinds: &[Kind], count: i32| {
+            let position = format!("position fen n7/8/8/8/8/8/4P3/8 b - - {count} 100");
+            search_with_kinds(kinds, &[], &position, "go depth 2")
+        };
+        let out = search(&KINDS, 98);
+        let (score, line) = last_lines(&out, 1).remove(0);
+        assert_eq!((score, line.len()), ("mate 8", 16), "{out}");
+        assert!(out.contains(" nodes 0 "), "{out}");
+        let out = search(&KINDS[..2], 98);
+        assert!(!out.contains(" nodes 0 "), "{out}");
+        let out = search(&KINDS, 99);
+        assert!(!out.contains(" mate "), "{out}");
+    }
+
     /// A pawn move starts the 50-move rule and the repetitions anew.
     #[test]
     fn a_pawn_move_makes_a_mate_stand() {
@@ -1877,6 +1920,40 @@ mod tests {
             let (told, line) = last_lines(&out, 1).remove(0);
             assert_eq!((told, line.len()), (score, plies), "{out}");
         }
+    }
+
+    /// Tables of another version are told of as soon as the folder is set, and the
+    /// search goes on without them.
+    #[test]
+    fn a_search_does_without_tables_of_another_version() {
+        use crate::varibases::tests::{SOLVED, make_old};
+        let dir = crate::misc::test_directory("varibases-uci-old");
+        SOLVED.write(&dir, &[Kind::Wdl, Kind::Dtw]);
+        make_old(&dir, |_| true);
+        let path = format!("setoption name SyzygyPath value {}", dir.display());
+        let root = "position fen 8/8/8/8/8/7k/8/R7 w - - 0 1";
+        let search = |path| {
+            let variant = "setoption name UCI_Variant value antichess";
+            search_with(engine(), &[variant, path, root, "go depth 4"])
+        };
+        let out = search(&path);
+        let lines: Vec<_> = out.lines().filter(|line| line.contains("arib")).collect();
+        let [found, told] = lines[..] else {
+            panic!("{out}")
+        };
+        assert!(
+            found.starts_with("info string Found 21 WDL, 21 DTW"),
+            "{out}"
+        );
+        assert!(told.ends_with(". Such tables count as missing."), "{out}");
+        let without = search("setoption name SyzygyPath value <empty>");
+        let end = |out: &str| out.lines().last().map(str::to_string);
+        assert!(
+            end(&out).is_some_and(|line| line.starts_with("bestmove ")),
+            "{out}"
+        );
+        assert_eq!(end(&out), end(&without), "{out}{without}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A solved root still waits for the end of an infinite search.

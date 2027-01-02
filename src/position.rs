@@ -18,9 +18,9 @@ use std::ops::{Index, IndexMut};
 use crate::attacks::*;
 use crate::bitboard::*;
 use crate::misc::{IStream, Prng, ValueList, is_space};
-use crate::movegen::{ALL, GenType, MoveList, Moves};
+use crate::movegen::{ALL, GenType, MoveList, MoveSink};
 use crate::types::*;
-use crate::variant::{Chess, Variant};
+use crate::variant::{Antichess, Atomic, Chess, Crazyhouse, ThreeCheck, Variant};
 
 mod antichess;
 mod atomic;
@@ -149,31 +149,6 @@ const _: () = {
         "Least significant bit of psq, castling and ep keys must be zero"
     );
 };
-
-/// The pieces of a board in nibbles, the lower half of the board's squares
-/// in the low nibbles and the upper half in the high ones, which tell
-/// repeated positions apart exactly where their keys could collide.
-pub type PiecePlacement = [u8; 32];
-
-#[inline(always)]
-fn pack_pieces(board: &[Piece; SQUARE_NB]) -> PiecePlacement {
-    // SAFETY: a Piece is a transparent u8.
-    let bytes: &[u8; SQUARE_NB] = unsafe { &*(board as *const [Piece; SQUARE_NB]).cast() };
-    let (low, high) = bytes.split_at(32);
-    // Two vector loads, a shift and an or, where byte by byte the lanes of
-    // the upper half were put together one at a time
-    std::array::from_fn(|i| low[i] | high[i] << 4)
-}
-
-/// Swaps the nibbles of two squares.
-#[inline(always)]
-fn swap_nibble(p: &mut PiecePlacement, s1: Square, s2: Square) {
-    let (i1, sh1) = (s1.idx() & 31, (s1.idx() & 0x20) >> 3);
-    let (i2, sh2) = (s2.idx() & 31, (s2.idx() & 0x20) >> 3);
-    let swap = ((p[i1] >> sh1) ^ (p[i2] >> sh2)) & 0xF;
-    p[i1] ^= swap << sh1;
-    p[i2] ^= swap << sh2;
-}
 
 // A Robin Hood table of the keys of the reversible moves of each piece
 // between two squares, and of the moves themselves, for Marcel van
@@ -363,13 +338,16 @@ pub struct StateInfo<V: Variant = Chess> {
     pub repetition: i32,
     pub key: Key,
     pub checkers_bb: Bitboard,
-    pub blockers_for_king: [Bitboard; COLOR_NB],
-    pub pinners: [Bitboard; COLOR_NB],
-    pub check_squares: [Bitboard; STATE_PIECE_TYPES],
+    /// The move that led here, which a null move does not set.
+    pub mv: Move,
+    // Computed when first needed, by ensure_check_info: ALL_PIECES's check
+    // squares, which mean nothing else, are empty until then
+    blockers_for_king: [Cell<Bitboard>; COLOR_NB],
+    pinners: [Cell<Bitboard>; COLOR_NB],
+    check_squares: [Cell<Bitboard>; STATE_PIECE_TYPES],
     // Computed when first asked for, by threats_by: ALL_PIECES's is empty
     // until then
     threats: [Cell<Bitboard>; STATE_PIECE_TYPES],
-    pub piece_placement: PiecePlacement,
 
     // What the variant keeps besides
     pub extra: V::StateExtra,
@@ -383,11 +361,24 @@ impl<V: Variant> StateInfo<V> {
 
     /// The bytes a move copies from the state before it.
     const CARRIED: usize = std::mem::offset_of!(StateInfo<V>, key);
+
+    /// Marks what is computed only when needed as not yet computed.
+    #[inline(always)]
+    fn clear_extra_bitboards(&self) {
+        self.check_squares[ALL_PIECES.idx()].set(Bitboard::EMPTY);
+        self.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
+    }
 }
 
 const _: () = assert!(StateInfo::<Chess>::CARRIED_KEYS == 48);
 const _: () = assert!(StateInfo::<Chess>::CARRIED == 64);
+
+// Four cache lines in every variant
 const _: () = assert!(size_of::<StateInfo<Chess>>() == 256);
+const _: () = assert!(size_of::<StateInfo<Atomic>>() == 256);
+const _: () = assert!(size_of::<StateInfo<ThreeCheck>>() == 256);
+const _: () = assert!(size_of::<StateInfo<Crazyhouse>>() == 256);
+const _: () = assert!(size_of::<StateInfo<Antichess>>() == 256);
 
 /// The states of the plies since the position was set, the current one last,
 /// and after them the slots of the states undone since, which stay states, so
@@ -444,6 +435,13 @@ impl<V: Variant> States<V> {
         unsafe { &*self.cur }
     }
 
+    #[inline(always)]
+    fn last_mut(&mut self) -> &mut StateInfo<V> {
+        debug_assert!(self.len > 0);
+        // SAFETY: `cur` always points to `slots[len - 1]`.
+        unsafe { &mut *self.cur }
+    }
+
     /// The state `plies` before the current state.
     ///
     /// # Safety
@@ -478,9 +476,9 @@ impl<V: Variant> States<V> {
             self.grow();
         }
         // SAFETY: slots `len - 1` and `len` both hold states, whose fields
-        // are all plain data but the threats' cells, of `Copy` values, so
-        // that the slot stays a state whatever of the other's fields are
-        // copied into it. No slice of the states covers slot `len`.
+        // are all plain data or cells of `Copy` values, so that the slot
+        // stays a state whatever of the other's fields are copied into it.
+        // No slice of the states covers slot `len`.
         unsafe {
             let prev = self.cur;
             let next = prev.add(1);
@@ -1042,39 +1040,53 @@ impl<V: Variant> Position<V> {
             (between_bb(rfrom, rto) | between_bb(kfrom, kto)) & !(kfrom | rfrom);
     }
 
-    /// Sets the pinners and the squares from which the side to move would
-    /// give check. The squares the other side attacks are computed lazily by
-    /// compute_threats(). Inlined, as Stockfish's set_check_info is in its
-    /// do_move.
+    /// Makes sure that the current state knows its pinners, the pieces that
+    /// block checks and the squares from which the side to move would give
+    /// check, which many positions of a search never need. In Antichess,
+    /// without checks, they stay empty.
     #[inline(always)]
-    fn set_extra_bitboards(&self, st: &mut StateInfo<V>) {
-        if V::ANTICHESS {
-            st.blockers_for_king = [Bitboard::EMPTY; COLOR_NB];
-            st.pinners = [Bitboard::EMPTY; COLOR_NB];
-            st.check_squares = [Bitboard::EMPTY; STATE_PIECE_TYPES];
-            st.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
-            return;
+    pub fn ensure_check_info(&self) {
+        if !self.has_check_info() {
+            self.compute_check_info();
         }
-        if V::ATOMIC {
-            self.atomic_set_extra_bitboards(st);
+    }
+
+    #[inline(always)]
+    fn has_check_info(&self) -> bool {
+        V::ANTICHESS || self.st().check_squares[ALL_PIECES.idx()].get().any()
+    }
+
+    /// Sets the current state's pinners and the squares from which the side
+    /// to move would give check: none in Atomic while the kings are adjacent
+    /// or either is missing.
+    #[inline(never)]
+    fn compute_check_info(&self) {
+        let st = self.st();
+        st.check_squares[ALL_PIECES.idx()].set(!Bitboard::EMPTY);
+
+        if V::ATOMIC && !self.atomic_has_checks() {
+            for bitboard in (st.blockers_for_king.iter())
+                .chain(&st.pinners)
+                .chain(&st.check_squares[PAWN.idx()..])
+            {
+                bitboard.set(Bitboard::EMPTY);
+            }
             return;
         }
 
-        self.update_slider_blockers(WHITE, st);
-        self.update_slider_blockers(BLACK, st);
+        self.update_slider_blockers(WHITE);
+        self.update_slider_blockers(BLACK);
 
         let them = !self.side_to_move;
         let ksq = self.king_square(them);
         let (bishop_attacks, rook_attacks) = both_attacks_bb(ksq, self.pieces());
 
-        st.check_squares[PAWN.idx()] = pawn_attacks(them, ksq);
-        st.check_squares[KNIGHT.idx()] = pseudo_attacks(KNIGHT, ksq);
-        st.check_squares[BISHOP.idx()] = bishop_attacks;
-        st.check_squares[ROOK.idx()] = rook_attacks;
-        st.check_squares[QUEEN.idx()] = bishop_attacks | rook_attacks;
-        st.check_squares[KING.idx()] = Bitboard::EMPTY;
-
-        st.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
+        st.check_squares[PAWN.idx()].set(pawn_attacks(them, ksq));
+        st.check_squares[KNIGHT.idx()].set(pseudo_attacks(KNIGHT, ksq));
+        st.check_squares[BISHOP.idx()].set(bishop_attacks);
+        st.check_squares[ROOK.idx()].set(rook_attacks);
+        st.check_squares[QUEEN.idx()].set(bishop_attacks | rook_attacks);
+        st.check_squares[KING.idx()].set(Bitboard::EMPTY);
     }
 
     /// Sets the current state's squares that the side not to move attacks,
@@ -1130,7 +1142,7 @@ impl<V: Variant> Position<V> {
                 & self.pieces_c(!self.side_to_move)
         };
 
-        self.set_extra_bitboards(st);
+        st.clear_extra_bitboards();
 
         for s in self.pieces() {
             let pc = self.piece_on(s);
@@ -1165,7 +1177,7 @@ impl<V: Variant> Position<V> {
             st.key ^= V::crazyhouse_key(&st.extra);
         }
         st.material_key = self.compute_material_key();
-        st.piece_placement = pack_pieces(&self.board);
+        st.mv = Move::none();
     }
 
     fn compute_material_key(&self) -> Key {
@@ -1253,11 +1265,11 @@ impl<V: Variant> Position<V> {
     /// Sets the pieces that keep the king of `c` out of check
     /// (`blockers_for_king[c]`) and the sliders of `!c` pinning pieces of `c`
     /// to it (`pinners[!c]`).
-    fn update_slider_blockers(&self, c: Color, st: &mut StateInfo<V>) {
+    fn update_slider_blockers(&self, c: Color) {
         let ksq = self.king_square(c);
 
-        st.blockers_for_king[c.idx()] = Bitboard::EMPTY;
-        st.pinners[(!c).idx()] = Bitboard::EMPTY;
+        let mut blockers = Bitboard::EMPTY;
+        let mut pinners = Bitboard::EMPTY;
 
         // Snipers are sliders that would attack the king if the pieces between
         // were removed.
@@ -1270,12 +1282,16 @@ impl<V: Variant> Position<V> {
             let b = between_bb(ksq, sniper_sq) & occupancy;
 
             if b.any() && !b.more_than_one() {
-                st.blockers_for_king[c.idx()] |= b;
+                blockers |= b;
                 if (b & self.pieces_c(c)).any() {
-                    st.pinners[(!c).idx()] |= sniper_sq;
+                    pinners |= sniper_sq;
                 }
             }
         }
+
+        let st = self.st();
+        st.blockers_for_king[c.idx()].set(blockers);
+        st.pinners[(!c).idx()].set(pinners);
     }
 
     /// All the pieces that attack `s`, sliders seeing through the board as
@@ -1316,12 +1332,14 @@ impl<V: Variant> Position<V> {
     /// table can be, is legal.
     #[inline(always)]
     pub fn legal(&self, m: Move) -> bool {
+        self.ensure_check_info();
         V::legal(self, m)
     }
 
     /// Tests whether a legal move gives check.
     #[inline(always)]
     pub fn gives_check(&self, m: Move) -> bool {
+        self.ensure_check_info();
         V::gives_check(self, m)
     }
 
@@ -1417,11 +1435,10 @@ impl<V: Variant> Position<V> {
         st.key ^= ZOBRIST.side;
         st.rep_window = 0;
         st.captured_piece = NO_PIECE;
-        st.piece_placement = self.st().piece_placement;
 
         self.side_to_move = !self.side_to_move;
 
-        self.set_extra_bitboards(st);
+        st.clear_extra_bitboards();
 
         st.repetition = 0;
         self.states.push();
@@ -1460,6 +1477,38 @@ impl<V: Variant> Position<V> {
         self.adjust_key50::<true>(k)
     }
 
+    /// The key after a legal move, as `key()` gives it once the move is made.
+    /// The move is made, with `scratch` as for `make_move`, only if it may
+    /// change the key by more than its two squares and the en passant square
+    /// before it.
+    pub fn key_after(&mut self, m: Move, scratch: &mut V::Dirties) -> Key {
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let double_push = self.piece_on(from).type_of() == PAWN && (to.0 ^ from.0) == 16;
+        let castling_rights =
+            self.castling_rights_mask[from.idx()] | self.castling_rights_mask[to.idx()];
+
+        if m.type_of() != NORMAL
+            || double_push
+            || self.can_castle(castling_rights)
+            || (V::ATOMIC && self.capture(m))
+            || (V::THREE_CHECK && self.gives_check(m))
+            || (V::CRAZYHOUSE && (m.is_drop() || self.capture(m) || self.is_promoted(from)))
+            || (V::ANTICHESS && m.is_king_promotion())
+        {
+            self.make_move(m, scratch);
+            let k = self.key();
+            self.undo_move(m);
+            return k;
+        }
+
+        let k = self.prefetch_key(m);
+        match self.ep_square() {
+            Square::NONE => k,
+            ep => k ^ ZOBRIST.enpassant[ep.file() as usize],
+        }
+    }
+
     /// Tests whether the static exchange evaluation of a move is at least
     /// `threshold`.
     #[inline(always)]
@@ -1469,24 +1518,27 @@ impl<V: Variant> Position<V> {
 
     /// Tests whether the position is drawn by the 50-move rule or by
     /// repetition. Stalemates are not detected.
+    #[inline(always)]
     pub fn is_draw(&self, ply: i32) -> bool {
-        if !V::CRAZYHOUSE
-            && self.st().rule50 > 99
-            && if V::ANTICHESS {
-                self.antichess_has_legal_move()
-            } else {
-                !self.in_check()
-                    || if V::ATOMIC {
-                        self.atomic_has_legal_move()
-                    } else {
-                        !MoveList::new::<ALL>(self).is_empty()
-                    }
-            }
-        {
-            return true;
-        }
+        (!V::CRAZYHOUSE && self.st().rule50 > 99 && !self.last_move_ended_game())
+            || self.is_repetition(ply)
+    }
 
-        self.is_repetition(ply)
+    /// Tests whether the last move ended the game, so that it isn't drawn by
+    /// the 50-move rule: with mate or, in Antichess, with no moves left.
+    #[cold]
+    #[inline(never)]
+    fn last_move_ended_game(&self) -> bool {
+        if V::ANTICHESS {
+            !self.antichess_has_legal_move()
+        } else {
+            self.in_check()
+                && if V::ATOMIC {
+                    !self.atomic_has_legal_move()
+                } else {
+                    MoveList::new::<ALL>(self).is_empty()
+                }
+        }
     }
 
     /// A draw score if the position repeats once after the root, or twice at
@@ -1572,15 +1624,12 @@ impl<V: Variant> Position<V> {
                         if ((between_bb(s1, s2) ^ s2) & self.pieces()).is_empty()
                             && !(V::CRAZYHOUSE && (self.is_promoted(s1) || self.is_promoted(s2)))
                         {
-                            let mut b = st.piece_placement;
-                            swap_nibble(&mut b, s1, s2);
-
                             // For nodes before or at the root, check that the
                             // move is a repetition rather than a move to the
                             // current position.
-                            if b == stp.piece_placement
+                            if (ply > i || stp.repetition != 0)
                                 && V::same_extra(&st.extra, &stp.extra)
-                                && (ply > i || stp.repetition != 0)
+                                && self.same_placement(i as usize, s1, s2)
                             {
                                 return true;
                             }
@@ -1596,6 +1645,63 @@ impl<V: Variant> Position<V> {
             i += 2;
         }
         false
+    }
+
+    /// Tests whether the pieces, once those on two squares have changed
+    /// places, stand as they did some plies ago. Asked to be sure when the
+    /// keys say so, which is rare.
+    #[inline(never)]
+    fn same_placement(&self, plies: usize, s1: Square, s2: Square) -> bool {
+        let mut board = self.board;
+        board.swap(s1.idx(), s2.idx());
+        // Whole vectors at a time, where == would stop at each square
+        self.board_before(plies).is_some_and(|before| {
+            let differ = |d, (a, b): (&Piece, &Piece)| d | (a.0 ^ b.0);
+            before.iter().zip(&board).fold(0, differ) == 0
+        })
+    }
+
+    /// The board as it was some plies ago, no further back than `rep_window`:
+    /// a copy with the moves since then taken back. None after castling,
+    /// which no position from before it can follow, as the castling rights
+    /// do not return.
+    fn board_before(&self, plies: usize) -> Option<[Piece; SQUARE_NB]> {
+        debug_assert!(plies as i32 <= self.st().rep_window);
+
+        let mut board = self.board;
+        for i in 0..plies {
+            // SAFETY: `i < plies <= rep_window < self.states.len()`.
+            let st = unsafe { self.states.back(i) };
+            let m = st.mv;
+            if m.type_of() == CASTLING {
+                return None;
+            }
+
+            let to = m.to_sq();
+            let mut pc = std::mem::replace(&mut board[to.idx()], NO_PIECE);
+
+            // The other variants' windows hold only moves to empty squares.
+            if V::CRAZYHOUSE {
+                if m.is_drop() {
+                    continue;
+                }
+                let us = pc.color();
+                if m.type_of() == EN_PASSANT {
+                    board[(to - pawn_push(us)).idx()] = st.captured_piece;
+                } else {
+                    board[to.idx()] = st.captured_piece;
+                }
+                if m.type_of() == PROMOTION {
+                    pc = make_piece(us, PAWN);
+                }
+            } else {
+                debug_assert!(m.type_of() == NORMAL && st.captured_piece == NO_PIECE);
+            }
+
+            debug_assert!(board[m.from_sq().idx()] == NO_PIECE);
+            board[m.from_sq().idx()] = pc;
+        }
+        Some(board)
     }
 
     /// Swaps the colors: the same position with White and Black exchanged,
@@ -1830,11 +1936,12 @@ impl<V: Variant> Position<V> {
         unsafe { self.states.next(StateInfo::<V>::CARRIED_KEYS) }
     }
 
-    /// `next_state` with the current state copied up to the blockers of the
-    /// kings, for a null move, which keeps the key and the checkers too, as
-    /// Stockfish's do_null_move copies its StateInfo. The null move sets the
-    /// fields after them, but for the threats, which it marks as not yet
-    /// computed, and Atomic's `extra`, which only undoing a capture reads.
+    /// `next_state` with the current state copied up to its move, for a null
+    /// move, which keeps the key and the checkers too, as Stockfish's
+    /// do_null_move copies its StateInfo. The null move marks the check
+    /// information and the threats as not yet computed. It leaves the slot's
+    /// move, as no window of repetitions reaches back over a null move, and
+    /// Atomic's `extra`, which only undoing a capture reads.
     ///
     /// # Safety
     ///
@@ -1842,44 +1949,39 @@ impl<V: Variant> Position<V> {
     /// `repetition`. A null move starts a new repetition window.
     #[inline(always)]
     unsafe fn next_state_null<'a>(&mut self) -> &'a mut StateInfo<V> {
-        // SAFETY: the bytes before `blockers_for_king`, within a state; the
-        // caller keeps the rest of the contract.
-        unsafe {
-            self.states
-                .next(std::mem::offset_of!(StateInfo<V>, blockers_for_king))
-        }
+        // SAFETY: the bytes before `mv`, within a state; the caller keeps
+        // the rest of the contract.
+        unsafe { self.states.next(std::mem::offset_of!(StateInfo<V>, mv)) }
     }
 
-    /// Records a move's repetition distance before making its state current.
-    /// Zero means no match in the variant's window. A negative distance to
-    /// the nearest match marks a third or later occurrence.
+    /// Makes a move's state the current one and records its repetition
+    /// distance. Zero means no match in the variant's window. A negative
+    /// distance to the nearest match marks a third or later occurrence.
     ///
     /// # Safety
     ///
-    /// `st` must be the pending state from `next_state` or `next_state_keys`,
-    /// with `st.rep_window <= self.states.len()`.
+    /// The pending state from `next_state` or `next_state_keys` must be
+    /// complete but for `repetition`, with `rep_window <= self.states.len()`,
+    /// and the caller must not use its reference to it after.
     #[inline(always)]
-    unsafe fn push_next_state(&mut self, st: &mut StateInfo<V>) {
-        st.repetition = 0;
-        let end = st.rep_window;
-        if end >= 4 {
-            let mut i = 4;
-            while i <= end as usize {
-                // SAFETY: i <= rep_window <= states.len(). The current state is
-                // still one ply behind st, so i plies back from st is i - 1 here.
-                let prev = unsafe { self.states.back(i - 1) };
-                if prev.key == st.key
-                    && prev.piece_placement == st.piece_placement
-                    && V::same_extra(&prev.extra, &st.extra)
-                {
-                    let plies = i as i32;
-                    st.repetition = if prev.repetition != 0 { -plies } else { plies };
-                    break;
-                }
-                i += 2;
-            }
-        }
+    unsafe fn push_next_state(&mut self) {
         self.states.push();
+        let st = self.st();
+        let mut repetition = 0;
+        let mut i = 4;
+        while i <= st.rep_window {
+            // SAFETY: `i <= rep_window < states.len()`.
+            let prev = unsafe { self.states.back(i as usize) };
+            if prev.key == st.key
+                && V::same_extra(&prev.extra, &st.extra)
+                && self.same_placement(i as usize, Square::A1, Square::A1)
+            {
+                repetition = if prev.repetition != 0 { -i } else { i };
+                break;
+            }
+            i += 2;
+        }
+        self.states.last_mut().repetition = repetition;
     }
 
     /// The current state.
@@ -1991,7 +2093,8 @@ impl<V: Variant> Position<V> {
 
     /// Appends the legal moves of kind `T` to `moves`.
     #[inline(always)]
-    pub fn generate<const T: GenType>(&self, moves: &mut Moves) {
+    pub fn generate<const T: GenType>(&self, moves: &mut impl MoveSink) {
+        self.ensure_check_info();
         V::generate::<T>(self, moves);
     }
 
@@ -2029,20 +2132,45 @@ impl<V: Variant> Position<V> {
         self.checkers().any()
     }
 
+    /// The pieces that keep the king of `c` out of check. For this and the
+    /// two below, `ensure_check_info` must have been called, as generating
+    /// moves and testing their legality do.
     #[inline(always)]
     pub fn blockers_for_king(&self, c: Color) -> Bitboard {
-        self.st().blockers_for_king[c.idx()]
+        debug_assert!(self.has_check_info());
+        self.st().blockers_for_king[c.idx()].get()
     }
 
+    /// The sliders of `c` that pin a piece to the other king.
     #[inline(always)]
     pub fn pinners(&self, c: Color) -> Bitboard {
-        self.st().pinners[c.idx()]
+        debug_assert!(self.has_check_info());
+        self.st().pinners[c.idx()].get()
     }
 
+    /// The squares from which a piece of type `pt` of the side to move would
+    /// give check.
     #[inline(always)]
     pub fn check_squares(&self, pt: PieceType) -> Bitboard {
+        debug_assert!(pt != ALL_PIECES && self.has_check_info());
         // `check_squares[KING]` is always empty, so clamping avoids bounds checks.
-        self.st().check_squares[pt.idx().min(KING.idx())]
+        self.st().check_squares[pt.idx().min(KING.idx())].get()
+    }
+
+    /// What `check_squares` tells, by type of piece.
+    #[cfg(use_avx512icl)]
+    #[inline(always)]
+    pub(crate) fn check_squares_by_type(&self) -> &[Cell<Bitboard>; STATE_PIECE_TYPES] {
+        debug_assert!(self.has_check_info());
+        &self.st().check_squares
+    }
+
+    /// What `threats_by` tells, by type of piece.
+    #[cfg(use_avx512icl)]
+    #[inline(always)]
+    pub(crate) fn threats_by_type(&self) -> &[Cell<Bitboard>; STATE_PIECE_TYPES] {
+        self.threats_by(ALL_PIECES);
+        &self.st().threats
     }
 
     /// The squares the side not to move attacks with pieces of type `pt`,
@@ -2350,10 +2478,12 @@ impl<V: Variant> Position<V> {
     /// Records the threats that putting (or removing) `pc` on `s` adds (or
     /// removes): those it makes, those made on it, and, with COMPUTE_RAY,
     /// those of sliders whose line through `s` it opens or closes, except
-    /// along a line that holds both squares of `no_rays_containing`. Out of
-    /// line, as Stockfish's is, since each move calls it several times.
+    /// along a line that holds both squares of `no_rays_containing`. Each move
+    /// calls it several times. ARM processors have the registers to run it
+    /// faster inlined. Elsewhere it stays out of line, as Stockfish's does.
     #[cfg(not(use_avx512icl))]
-    #[inline(never)]
+    #[cfg_attr(target_arch = "aarch64", inline(always))]
+    #[cfg_attr(not(target_arch = "aarch64"), inline(never))]
     fn update_piece_threats<const COMPUTE_RAY: bool, const N: usize>(
         &self,
         pc: Piece,
@@ -2651,10 +2781,26 @@ impl<V: Variant> Position<V> {
     }
 
     /// Tests whether a legal move gives check.
+    #[inline(always)]
     pub(crate) fn chess_gives_check(&self, m: Move) -> bool {
         debug_assert!(m.is_ok());
         debug_assert!(self.moved_piece(m).color() == self.side_to_move);
 
+        let from = m.from_sq();
+
+        if m.type_of() == NORMAL && !self.blockers_for_king(!self.side_to_move).has(from) {
+            return self
+                .check_squares(self.piece_on(from).type_of())
+                .has(m.to_sq());
+        }
+
+        self.gives_special_check(m)
+    }
+
+    /// The rare cases of `chess_gives_check`: moves of a piece that blocks a
+    /// line to the enemy king, promotions, castling and en passant.
+    #[inline(never)]
+    fn gives_special_check(&self, m: Move) -> bool {
         let from = m.from_sq();
         let to = m.to_sq();
         let us = self.side_to_move;
@@ -2670,22 +2816,8 @@ impl<V: Variant> Position<V> {
                 || m.type_of() == CASTLING;
         }
 
-        // The other kinds of move apart, so that this, the common path,
-        // saves no registers.
-        m.type_of() != NORMAL && self.special_gives_check(m)
-    }
-
-    /// The rest of `chess_gives_check`, for a promotion, an en passant
-    /// capture or castling that gives neither a direct nor an ordinary
-    /// discovered check.
-    #[cold]
-    #[inline(never)]
-    fn special_gives_check(&self, m: Move) -> bool {
-        let from = m.from_sq();
-        let to = m.to_sq();
-        let us = self.side_to_move;
-
         match m.type_of() {
+            NORMAL => false,
             PROMOTION => (attacks_bb(m.promotion_type(), to, self.pieces() ^ from)
                 & self.pieces_cpt(!us, KING))
             .any(),
@@ -2736,6 +2868,7 @@ impl<V: Variant> Position<V> {
         st.rep_window = prev_rep_window + 1;
 
         let Dirties {
+            key: dirty_key,
             dirty_piece: dp,
             dirty_threats: dts,
             dirty_pawn_pairs: dpps,
@@ -2859,8 +2992,10 @@ impl<V: Variant> Position<V> {
                 let pawns = pawn_attacks(us, ep_square) & self.pieces_cpt(them, PAWN);
 
                 if pawns.any() {
+                    // Of the position before the move, still on the board
+                    self.ensure_check_info();
                     let ksq = self.king_square(them);
-                    let not_blockers = !self.st().blockers_for_king[them.idx()];
+                    let not_blockers = !self.blockers_for_king(them);
                     let no_discovery = (from & not_blockers).any() || from.file() == ksq.file();
 
                     // A pawn that discovers check never allows en passant.
@@ -2923,6 +3058,7 @@ impl<V: Variant> Position<V> {
         prefetcher.prefetch(st, pc, to);
 
         st.key = k;
+        *dirty_key = k;
 
         // Move the piece; castling was handled above.
         if m.type_of() != CASTLING {
@@ -2952,12 +3088,11 @@ impl<V: Variant> Position<V> {
 
         self.side_to_move = !self.side_to_move;
 
-        self.set_extra_bitboards(st);
+        st.clear_extra_bitboards();
+        st.mv = m;
 
-        st.piece_placement = pack_pieces(&self.board);
-
-        // SAFETY: this is the pending state and the window grew by at most one ply.
-        unsafe { self.push_next_state(st) };
+        // SAFETY: the state is complete, and the window grew by at most one ply.
+        unsafe { self.push_next_state() };
 
         debug_assert_eq!(self.check(), Ok(()));
 
@@ -3088,6 +3223,7 @@ impl<V: Variant> Position<V> {
         } else {
             self.pieces() ^ from ^ to
         };
+        self.ensure_check_info();
         let mut stm = self.side_to_move;
         let mut attackers = self.attackers_to_occ(to, occupied);
         let mut res = 1;
@@ -3241,5 +3377,127 @@ impl<V: Variant> fmt::Display for Position<V> {
             write!(f, "{} ", square_to_uci(s))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Plays random games in which pieces often go back where they came
+    /// from, so that positions repeat, and checks each position's boards of
+    /// some plies before, and its repetition, against the positions
+    /// themselves. Returns how many positions repeated, and how many moves
+    /// were captures, en passant, promotions, castling and drops.
+    fn check_games<V: Variant>(starts: &[&str]) -> (usize, [usize; 5]) {
+        let mut rng = Prng::new(20261229);
+        let mut dirties = V::Dirties::default();
+        let (mut repeated, mut kinds) = (0, [0; 5]);
+
+        for start in starts {
+            for _ in 0..100 {
+                let mut pos = Position::<V>::from_fen(start, false).unwrap();
+                let mut before: Vec<Position<V>> = Vec::new();
+                let mut line: Vec<Move> = Vec::new();
+                for _ in 0..60 {
+                    let moves = MoveList::new::<ALL>(&pos);
+                    if moves.is_empty() {
+                        break;
+                    }
+                    let pick = |rng: &mut Prng, wanted: &dyn Fn(Move) -> bool| {
+                        let moves: Vec<Move> =
+                            moves.iter().copied().filter(|&m| wanted(m)).collect();
+                        (!moves.is_empty())
+                            .then(|| moves[(rng.rand64() % moves.len() as u64) as usize])
+                    };
+                    let back = match line.iter().rev().nth(1) {
+                        Some(m) if !m.is_drop() => Move::new(m.to_sq(), m.from_sq()),
+                        _ => Move::none(),
+                    };
+                    let m = match rng.rand64() % 8 {
+                        0..=3 => pick(&mut rng, &|m| m == back),
+                        4 => pick(&mut rng, &|m| m.type_of() != NORMAL || pos.capture(m)),
+                        _ => None,
+                    };
+                    let m = m.unwrap_or_else(|| pick(&mut rng, &|_| true).unwrap());
+
+                    kinds[0] += (pos.capture(m) && m.type_of() != EN_PASSANT) as usize;
+                    kinds[1] += (m.type_of() == EN_PASSANT) as usize;
+                    kinds[2] += (m.type_of() == PROMOTION) as usize;
+                    kinds[3] += (m.type_of() == CASTLING) as usize;
+                    kinds[4] += m.is_drop() as usize;
+
+                    before.push(pos.clone());
+                    line.push(m);
+                    pos.make_move(m, &mut dirties);
+
+                    let (n, st) = (line.len(), pos.state());
+                    let window = st.rep_window as usize;
+                    for plies in 1..=window {
+                        let castled = line[n - plies..].iter().any(|m| m.type_of() == CASTLING);
+                        assert!(
+                            pos.board_before(plies)
+                                == (!castled).then_some(*before[n - plies].piece_array()),
+                            "{} {plies} plies before {} after {line:?}",
+                            V::NAME,
+                            pos.fen()
+                        );
+                    }
+
+                    let nearest = (4..=window).step_by(2).find(|plies| {
+                        let (other, old) = (&before[n - plies], before[n - plies].state());
+                        pos.piece_array() == other.piece_array()
+                            && (st.castling_rights, st.ep_square)
+                                == (old.castling_rights, old.ep_square)
+                            && V::same_extra(&st.extra, &old.extra)
+                    });
+                    let distance = nearest.map_or(0, |plies| {
+                        let again = before[n - plies].state().repetition != 0;
+                        if again { -(plies as i32) } else { plies as i32 }
+                    });
+                    assert_eq!(
+                        st.repetition,
+                        distance,
+                        "{} {} after {line:?}",
+                        V::NAME,
+                        pos.fen()
+                    );
+                    repeated += (distance != 0) as usize;
+                }
+            }
+        }
+        (repeated, kinds)
+    }
+
+    #[test]
+    fn boards_and_repetitions_are_those_of_the_positions_before() {
+        const STARTS: [&str; 3] = [
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+            "4k3/2p5/3n4/8/8/3N4/2P5/4K3 w - - 0 1",
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        ];
+        let chess = check_games::<Chess>(&STARTS);
+        assert!(chess.0 > 300 && chess.1[3] > 20, "{chess:?}");
+        let atomic = check_games::<Atomic>(&STARTS);
+        assert!(atomic.0 > 300 && atomic.1[3] > 20, "{atomic:?}");
+        let threecheck = check_games::<ThreeCheck>(&STARTS);
+        assert!(threecheck.0 > 100 && threecheck.1[3] > 20, "{threecheck:?}");
+        let antichess = check_games::<Antichess>(&[
+            "1k6/8/8/8/8/8/8/6K1 w - - 0 1",
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+        ]);
+        assert!(antichess.0 > 100, "{antichess:?}");
+
+        // Whose window holds moves of every kind
+        let crazyhouse = check_games::<Crazyhouse>(&[
+            "r3k2r/1P4p1/8/2pP4/2Pp4/8/1p4P1/R3K2R[QRBNPqrbnp] w KQkq c6 0 1",
+            "4k3/5r2/8/5N2/3n4/8/3R4/4K3[] w - - 0 1",
+            "4k3/8/8/2pP4/8/8/8/4K3[] w - c6 0 1",
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR[] w KQkq - 0 1",
+        ]);
+        assert!(
+            crazyhouse.0 > 100 && crazyhouse.1.iter().all(|&n| n > 5),
+            "{crazyhouse:?}"
+        );
     }
 }

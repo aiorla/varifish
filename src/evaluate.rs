@@ -26,9 +26,9 @@ use crate::uci::to_cp;
 use crate::variant::Variant;
 
 /// The network varifish's chess evaluates with by default, Stockfish's
-/// nn-c4ea7c94357a.nnue, unchanged and not embedded; named `chess-` and the
+/// nn-36f9fbc7c134.nnue, unchanged and not embedded; named `chess-` and the
 /// start of its SHA-256, as the other variants' networks are
-pub const EVAL_FILE_DEFAULT_NAME: &str = "chess-c4ea7c94357a.nnue";
+pub const EVAL_FILE_DEFAULT_NAME: &str = "chess-36f9fbc7c134.nnue";
 
 /// The evaluation of a position not in check, from the side to move's
 /// point of view, whose state the stack's latest state holds.
@@ -65,19 +65,20 @@ pub(crate) fn scale_evaluation<V: Variant>(nnue: Value, pos: &Position<V>) -> Va
 /// else bootstrapping from chess's network plus `bootstrap_bonus(pos)`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_with_chess_bootstrap<V, N, F, B>(
+pub(crate) fn evaluate_with_chess_bootstrap<V, N, C, F, B>(
     dedicated: Option<&N>,
     networks: &Networks,
     pos: &Position<V>,
     accumulators: &mut AccumulatorStack,
-    caches: &mut AccumulatorCaches,
+    caches: &mut C,
     use_nnue: UseNnue,
     eval_dedicated: F,
     bootstrap_bonus: B,
 ) -> Value
 where
     V: Variant,
-    F: FnOnce(&N, &Position<V>, &mut AccumulatorStack, &mut AccumulatorCaches) -> Value,
+    C: AsMut<AccumulatorCaches>,
+    F: FnOnce(&N, &Position<V>, &mut AccumulatorStack, &mut C) -> Value,
     B: FnOnce(&Position<V>) -> Value,
 {
     if let Some(network) = dedicated {
@@ -92,7 +93,7 @@ where
         .chess
         .network()
         .expect("searches verify that a dedicated or chess network is loaded");
-    let nnue = chess_net.evaluate(pos, accumulators, caches);
+    let nnue = chess_net.evaluate(pos, accumulators, caches.as_mut());
     let base = if use_nnue == UseNnue::Pure {
         nnue
     } else {
@@ -104,7 +105,7 @@ where
 /// Formats `eval` trace output for a variant with a dedicated network or
 /// chess-network bootstrap plus a bonus line.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn trace_with_chess_bootstrap<V, N, const S: usize, Fe, Ft, B>(
+pub(crate) fn trace_with_chess_bootstrap<V, N, C, const S: usize, Fe, Ft, B>(
     dedicated: Option<&N>,
     networks: &Networks,
     pos: &Position<V>,
@@ -116,9 +117,9 @@ pub(crate) fn trace_with_chess_bootstrap<V, N, const S: usize, Fe, Ft, B>(
 ) -> String
 where
     V: Variant,
-    AccumulatorCaches: Caches<N>,
-    Fe: FnOnce(&N, &Position<V>, &mut AccumulatorStack, &mut AccumulatorCaches) -> Value,
-    Ft: FnOnce(&N, &Position<V>, &mut AccumulatorStack, &mut AccumulatorCaches) -> NnueEvalTrace<S>,
+    C: Caches<N>,
+    Fe: FnOnce(&N, &Position<V>, &mut AccumulatorStack, &mut C) -> Value,
+    Ft: FnOnce(&N, &Position<V>, &mut AccumulatorStack, &mut C) -> NnueEvalTrace<S>,
     B: Fn(&Position<V>) -> Value,
 {
     if !pos.checkers().is_empty() {
@@ -130,7 +131,7 @@ where
     ss.push('\n');
 
     let (raw, final_v, bootstrap) = if let Some(network) = dedicated {
-        let mut caches = <AccumulatorCaches as Caches<N>>::new(Some(network));
+        let mut caches = C::new(Some(network));
         let mut trace_acc = AccumulatorStack::new();
         let t = trace_dedicated(network, pos, &mut trace_acc, &mut caches);
         ss += &format_trace(pos, &t.positional[..t.layer_stacks], t.correct_bucket);

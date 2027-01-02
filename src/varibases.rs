@@ -1,6 +1,6 @@
 //! The endgame tables of varibases, for Atomic and Antichess. A `wdl` table
 //! tells who wins by the 50-move rule, and a `dtw` table in how many moves a
-//! side wins without it.
+//! side wins without it. What those of the other kinds are for tells `by_rule`.
 //!
 //! A file holds one ending, such as `KRPvK.atomic.wdl.vbt`. Its reader is
 //! varibases' own, unchanged. A table doesn't tell what some moves settle, so
@@ -10,6 +10,9 @@
 //! A distance of up to 100 plies also tells who wins by the rule. For a longer one
 //! only a `wdl` table does, as a capture or pawn move on the way may save the win
 //! from the rule.
+//!
+//! A table made for another version of varifish may have a format that this one
+//! can't read. It counts as missing, and the engine says so.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -18,18 +21,22 @@ use std::sync::OnceLock;
 use crate::bitboard::{RANK_2_BB, RANK_7_BB};
 use crate::movegen::{ALL, MoveList};
 use crate::position::{Position, material_key_of};
+use crate::search::UpdateInfoString;
 use crate::syzygy::{Mapping, WDL_CURSED_WIN, WDL_LOSS, WDL_WIN, WdlScore, fail};
 use crate::types::*;
 use crate::variant::Variant;
 
-use reader::{Counts, Dtw, Kind, Table, Wdl};
+use reader::{Counts, Dtw, Kind, Known, Side, Steps, Table, Wdl};
 
+mod by_rule;
 pub mod reader;
 
 // The kinds of tables
 const WDL: usize = 0;
 const DTW: usize = 1;
-const KINDS: [Kind; 2] = [Kind::Wdl, Kind::Dtw];
+const DTZ: usize = 2;
+const DTW50: usize = 3;
+const KINDS: [Kind; 4] = [Kind::Wdl, Kind::Dtw, Kind::Dtz, Kind::Dtw50];
 
 /// Within a probe, twice a WdlScore stands for an outcome. This is between a
 /// cursed win and a win: which one, a distance doesn't tell. A loss is the same
@@ -44,12 +51,15 @@ pub struct Varibases {
     /// side is Black. The search for a key ends at the first empty slot.
     slots: Vec<Option<(Key, u32, bool)>>,
     /// The number of tables of each kind
-    found: [usize; 2],
+    found: [usize; 4],
     max_cardinality: i32,
+    /// Who hears of the first table met that has another version of the format
+    tell: Option<UpdateInfoString>,
+    told: OnceLock<()>,
 }
 
 /// The table of each kind for an ending, None if missing
-type Ending = [Option<TableFile>; 2];
+type Ending = [Option<TableFile>; 4];
 
 /// A table's file, mapped at first access
 struct TableFile {
@@ -58,8 +68,9 @@ struct TableFile {
 }
 
 impl TableFile {
-    /// None if the file cannot be read; a corrupt one stops the engine.
-    fn mapped(&self) -> Option<&(Table, Mapping)> {
+    /// None if the file cannot be read, or if its format has another version,
+    /// which goes to `tell`. A corrupt one stops the engine.
+    fn mapped(&self, tell: impl Fn(&str)) -> Option<&(Table, Mapping)> {
         let map = || {
             let mapping = Mapping::open(&self.path)?;
             let table = Table::open(mapping.bytes()).and_then(|table| {
@@ -72,11 +83,24 @@ impl TableFile {
             });
             match table {
                 Ok(table) => Some((table, mapping)),
-                Err(error) => fail(&format!("{}: {error}", self.path.display())),
+                Err(error) => {
+                    let error = format!("{}: {error}", self.path.display());
+                    if !has_another_version(mapping.bytes()) {
+                        fail(&error);
+                    }
+                    tell(&error);
+                    None
+                }
             }
         };
         self.mapped.get_or_init(map).as_ref()
     }
+}
+
+/// Whether a file is a table in another version of the format
+fn has_another_version(bytes: &[u8]) -> bool {
+    let own = format!("varibases {} ", reader::VERSION);
+    bytes.starts_with(b"varibases ") && !bytes.starts_with(own.as_bytes())
 }
 
 /// The score of a table's distance, as a mate from the position itself. The
@@ -92,10 +116,44 @@ fn score_of<V: Variant>(distance: Dtw) -> Value {
 
 /// What an outcome (`WDL`) or a score (`DTW`) is to the side that moves there.
 fn before<const T: usize>(value: i32) -> i32 {
-    if T == WDL {
-        -value
-    } else {
-        value.signum() - value
+    if T == WDL { -value } else { before_mate(value) }
+}
+
+fn before_mate(score: Value) -> Value {
+    score.signum() - score
+}
+
+/// A position in its table of a kind
+struct Found<'a> {
+    table: &'a Table,
+    mapping: &'a Mapping,
+    /// Which of the table's sides is to move, and whether its first is Black
+    to_move: usize,
+    swapped: bool,
+}
+
+impl Found<'_> {
+    /// The squares of the pieces of a kind that one of the table's sides has
+    fn set<V: Variant>(&self, pos: &Position<V>, side: usize, kind: usize) -> u64 {
+        let color = if (side == 1) == self.swapped {
+            WHITE
+        } else {
+            BLACK
+        };
+        pos.pieces_cpt(color, PieceType(kind as u8 + 1)).0
+    }
+
+    fn value<V: Variant>(&self, pos: &Position<V>, side: &Side) -> u16 {
+        let set = |side, kind| self.set(pos, side, kind);
+        let ahead = |range| self.mapping.read_ahead(range);
+        side.get(self.mapping.bytes(), self.swapped, set, ahead)
+    }
+
+    /// How many moves more a win takes with so many plies to spare
+    fn later<V: Variant>(&self, pos: &Position<V>, steps: &Steps, known: Known, spare: u32) -> u32 {
+        let set = |side, kind| self.set(pos, side, kind);
+        let ahead = |range| self.mapping.read_ahead(range);
+        steps.get(self.mapping.bytes(), self.swapped, set, known, spare, ahead)
     }
 }
 
@@ -108,7 +166,7 @@ impl Varibases {
             return found;
         }
 
-        let mut all: BTreeMap<Counts, [Option<PathBuf>; 2]> = BTreeMap::new();
+        let mut all: BTreeMap<Counts, [Option<PathBuf>; 4]> = BTreeMap::new();
         let entries = paths.iter().filter_map(|dir| std::fs::read_dir(dir).ok());
         for path in entries.flatten().flatten().map(|entry| entry.path()) {
             let name = path.file_name().and_then(|name| name.to_str());
@@ -127,8 +185,11 @@ impl Varibases {
 
         found.slots = vec![None; (8 * all.len()).next_power_of_two()];
         for (counts, files) in all {
-            let pieces = counts.as_flattened().iter().map(|&count| i32::from(count));
-            found.max_cardinality = found.max_cardinality.max(pieces.sum());
+            // The other kinds are of no use alone.
+            if files[WDL].is_some() || files[DTW].is_some() {
+                let pieces = counts.as_flattened().iter().map(|&count| i32::from(count));
+                found.max_cardinality = found.max_cardinality.max(pieces.sum());
+            }
             for (count, file) in found.found.iter_mut().zip(&files) {
                 *count += usize::from(file.is_some());
             }
@@ -179,6 +240,32 @@ impl Varibases {
         }
     }
 
+    /// From now on `tell` hears of the first table met that has another version of
+    /// the format. To find out at once about a folder of such tables, this opens
+    /// one of each kind.
+    pub fn tell_of_other_versions(&mut self, tell: UpdateInfoString) {
+        self.tell = Some(tell);
+        for kind in 0..KINDS.len() {
+            let mut files = self
+                .endings
+                .iter()
+                .filter_map(|ending| ending[kind].as_ref());
+            if let Some(file) = files.next() {
+                self.mapped(file);
+            }
+        }
+    }
+
+    fn mapped<'a>(&self, file: &'a TableFile) -> Option<&'a (Table, Mapping)> {
+        file.mapped(|error| {
+            if self.told.set(()).is_ok()
+                && let Some(tell) = &self.tell
+            {
+                tell(&format!("{error}. Such tables count as missing."));
+            }
+        })
+    }
+
     /// The most pieces of the tables found
     pub fn max_cardinality(&self) -> i32 {
         self.max_cardinality
@@ -187,9 +274,11 @@ impl Varibases {
     /// What tables were found, if any
     pub fn info(&self) -> Option<String> {
         (!self.endings.is_empty()).then(|| {
+            let [wdl, dtw, dtz, dtw50] = self.found;
+            let most = self.max_cardinality;
             format!(
-                "Found {} WDL and {} DTW varibases files (up to {}-man).",
-                self.found[WDL], self.found[DTW], self.max_cardinality
+                "Found {wdl} WDL, {dtw} DTW, {dtz} DTZ and {dtw50} DTW50 varibases files \
+                 (up to {most}-man)."
             )
         })
     }
@@ -280,20 +369,27 @@ impl Varibases {
 
     /// What the table of a position says by itself.
     fn read<V: Variant, const T: usize>(&self, pos: &Position<V>) -> Option<i32> {
-        let (ending, first_is_black) = self.ending(pos.material_key())?;
-        let (table, mapping) = ending[T].as_ref()?.mapped()?;
-        let black_to_move = pos.side_to_move() == BLACK;
-        // Where both sides have the same pieces, the one to move is the first.
-        let alike = table.sides.len() == 1;
-        let swapped = if alike { black_to_move } else { first_is_black };
-        let side = &table.sides[usize::from(black_to_move != swapped)];
-        let value = side.get(mapping.bytes(), swapped, |side, kind| {
-            let color = if (side == 1) == swapped { WHITE } else { BLACK };
-            pos.pieces_cpt(color, PieceType(kind as u8 + 1)).0
-        });
+        let found = self.find(pos, T)?;
+        let value = found.value(pos, &found.table.sides[found.to_move]);
         Some(match T {
             WDL => 2 * (Wdl::of(value) as WdlScore + WDL_LOSS),
             _ => score_of::<V>(Dtw::of(value)),
+        })
+    }
+
+    #[inline]
+    fn find<V: Variant>(&self, pos: &Position<V>, kind: usize) -> Option<Found<'_>> {
+        let (ending, first_is_black) = self.ending(pos.material_key())?;
+        let (table, mapping) = self.mapped(ending[kind].as_ref()?)?;
+        let black_to_move = pos.side_to_move() == BLACK;
+        // Where both sides have the same pieces, the one to move is the first.
+        let alike = table.counts[0] == table.counts[1];
+        let swapped = if alike { black_to_move } else { first_is_black };
+        Some(Found {
+            table,
+            mapping,
+            to_move: usize::from(black_to_move != swapped),
+            swapped,
         })
     }
 }
@@ -301,7 +397,7 @@ impl Varibases {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::Path;
-    use std::sync::LazyLock;
+    use std::sync::{Arc, LazyLock, Mutex};
 
     use super::*;
     use crate::misc::test_directory;
@@ -311,21 +407,18 @@ pub(crate) mod tests {
     use crate::uci::move_to_uci;
     use crate::variant::{Antichess, Atomic};
     use reader::{
-        ALIGNED, CHECKSUM, Group, MOST_COVERED, NONE, Order, SPAN, VERSION, counts, file_name,
+        ALIGNED, CHECKSUM, CODE, FIRST_BITS, Group, LATER_BITS, LEAST, LONGEST, NODE_BITS, Order,
+        ROW, SECOND_BITS, TURNS, UNIT, VERSION, counts, file_name, row_key, spread,
     };
 
     /// The order of an ending's positions in the tables written here
     fn order(counts: &Counts) -> Order {
         let mut groups = Group::all(counts);
         groups.sort_by_key(|group| !group.is_pawns());
-        let natural = groups
-            .into_iter()
-            .map(|group| (group, group.board().collect()));
-        Order::new(&natural.collect::<Vec<_>>(), None).unwrap()
+        Order::new(&groups, true).unwrap()
     }
 
-    /// Writes a table of these values, by the side to move and the number of a
-    /// position. A code stands for equal values in a row.
+    /// Writes a table of these values, by the side to move and the number of a position
     fn write(
         dir: &Path,
         game: &str,
@@ -333,75 +426,221 @@ pub(crate) mod tests {
         kind: Kind,
         value: impl Fn(usize, usize) -> u16,
     ) {
-        const INDEX_BITS: u32 = 7;
+        let counts = counts(ending).unwrap();
+        let sides = if counts[0] == counts[1] { 1 } else { 2 };
+        write_places(dir, game, ending, kind, &[0, 1][..sides], value);
+    }
+
+    /// The same for a `dtz` table too, by the places that it has: twice the side to move,
+    /// and one more where that one loses
+    fn write_places(
+        dir: &Path,
+        game: &str,
+        ending: &str,
+        kind: Kind,
+        places: &[usize],
+        value: impl Fn(usize, usize) -> u16,
+    ) {
         let counts = counts(ending).unwrap();
         let order = order(&counts);
-        let positions = order.positions();
         let line = format!("varibases {VERSION} {game} {ending} {}\n", kind.word());
         let mut bytes = line.into_bytes();
-        let mut parts = Vec::new();
-        for side in 0..if counts[0] == counts[1] { 1 } else { 2 } {
-            for (i, placed) in order.groups().iter().enumerate() {
-                bytes.push(placed.group.letter());
-                bytes.extend(placed.group.board().filter(|_| i > 0));
-            }
-            // The value of each code, how many it stands for and the first's
-            // position
-            let mut codes: Vec<(u16, u16, usize)> = Vec::new();
-            for at in 0..positions {
-                let own = value(side, at);
-                match codes.last_mut() {
-                    Some((last, count, _)) if *last == own && *count < MOST_COVERED as u16 => {
-                        *count += 1;
-                    }
-                    _ => codes.push((own, 1, at)),
-                }
-            }
-            parts.push((bytes.len(), codes));
-            bytes.extend([0; 16]);
+        if matches!(kind, Kind::Dtz | Kind::Dtw50) {
+            bytes.push(places.iter().map(|place| 1 << place).sum());
         }
-        for (at, codes) in parts {
-            let mut symbols: Vec<_> = codes.iter().map(|code| (code.0, code.1)).collect();
-            symbols.sort_unstable();
-            symbols.dedup();
+        let about = order.groups().len() + 20 + 2 * LONGEST as usize;
+        let mut begin = bytes.len() + places.len() * about;
+        let mut all = Vec::new();
+        for &place in places {
+            begin = begin.next_multiple_of(ALIGNED);
+            bytes.extend(order.groups().iter().map(|placed| placed.group.letter()));
+            let values: Vec<_> = (0..order.positions()).map(|at| value(place, at)).collect();
+            let (own, packed) = pack(&values, begin);
+            bytes.extend(own);
+            begin += packed.len();
+            all.push(packed);
+        }
+        for own in all {
             bytes.resize(bytes.len().next_multiple_of(ALIGNED), 0);
-            let start = bytes.len() as u64;
-            bytes[at..at + 8].copy_from_slice(&start.to_le_bytes());
-            bytes[at + 8..at + 12].copy_from_slice(&(codes.len() as u32).to_le_bytes());
-            bytes[at + 12..at + 14].copy_from_slice(&(symbols.len() as u16).to_le_bytes());
-            bytes[at + 14] = INDEX_BITS as u8;
-
-            let code_of = |position| codes.partition_point(|code| code.2 <= position) - 1;
-            let spans: Vec<_> = (0..positions).step_by(1 << SPAN).map(code_of).collect();
-            bytes.extend(spans.iter().flat_map(|&code| (code as u32).to_le_bytes()));
-            for first in (0..positions).step_by(1 << INDEX_BITS) {
-                let middle = (first + (1 << INDEX_BITS >> 1)).min(positions - 1);
-                let code = code_of(middle);
-                let entry = (code - spans[first >> SPAN]) | (middle - codes[code].2) << SPAN;
-                bytes.extend((entry as u32).to_le_bytes());
-            }
-            bytes.extend(
-                symbols
-                    .iter()
-                    .flat_map(|symbol| (symbol.1 - 1).to_le_bytes()),
-            );
-            for &(value, _) in &symbols {
-                bytes.extend(&(u64::from(value) | u64::from(NONE) << 12).to_le_bytes()[..5]);
-            }
-            for two in codes.chunks(2) {
-                let symbol = |code: &(u16, u16, usize)| {
-                    symbols.binary_search(&(code.0, code.1)).unwrap() as u32
-                };
-                let two = symbol(&two[0]) | two.get(1).map_or(0, symbol) << 12;
-                bytes.extend(&two.to_le_bytes()[..3]);
-            }
-            if codes.len() % 2 == 1 {
-                bytes.pop();
-            }
+            bytes.extend(own);
         }
         // A checksum follows, which only varibases reads.
         bytes.resize(bytes.len().next_multiple_of(ALIGNED) + CHECKSUM, 0);
         std::fs::write(dir.join(file_name(game, &counts, kind)), bytes).unwrap();
+    }
+
+    /// Writes a `dtw50` table with the losses of the second side. In all of them a win
+    /// takes 3 moves more, with 4 plies to spare 1 more, and with 10 no more.
+    fn write_steps(dir: &Path, game: &str, ending: &str) {
+        // The first node goes on to one of the next four, by how many moves more it takes
+        // so far. Their codes have just one symbol each, which takes no bits.
+        const BY_LATER: u32 = 1;
+        let node = |to: u32, by: u32| to << NODE_BITS | by;
+        let nodes = [
+            node(1, BY_LATER),
+            node(0, 0),
+            node(4, 0),
+            node(0, 0),
+            node(2, 0),
+        ];
+        let step = |later: u16, fewer: u16| fewer << LATER_BITS | later;
+        let codes = [[0, 3], [0, step(4, 2)], [0, step(6, 1)]].concat();
+        // The index has one word, for all positions, and there are no bits.
+        let (words, shift) = ([0u64], u64::BITS as u8 - 1);
+
+        let (counts, kind) = (counts(ending).unwrap(), Kind::Dtw50);
+        let line = format!("varibases {VERSION} {game} {ending} {}\n", kind.word());
+        let mut bytes = line.into_bytes();
+        bytes.push(1 << 3);
+        let order = order(&counts);
+        bytes.extend(order.groups().iter().map(|placed| placed.group.letter()));
+        let begin = (bytes.len() + 27).next_multiple_of(ALIGNED);
+        bytes.extend(
+            [begin, words.len()]
+                .map(|number| (number as u64).to_le_bytes())
+                .concat(),
+        );
+        bytes.extend(
+            [nodes.len(), codes.len()]
+                .map(|number| (number as u32).to_le_bytes())
+                .concat(),
+        );
+        bytes.extend([shift, 0, 0]);
+        bytes.resize(begin, 0);
+        bytes.extend(nodes.iter().flat_map(|node| node.to_le_bytes()));
+        bytes.extend(codes.iter().flat_map(|pair| pair.to_le_bytes()));
+        bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+        bytes.resize(bytes.len().next_multiple_of(ALIGNED) + CHECKSUM, 0);
+        std::fs::write(dir.join(file_name(game, &counts, kind)), bytes).unwrap();
+    }
+
+    /// What the beginning of a file says of values, and the bytes that tell them from `begin`
+    /// on. Each row that there is has a pattern here, and each value a code. So a position
+    /// has no bits, and a row only a string.
+    fn pack(values: &[u16], begin: usize) -> (Vec<u8>, Vec<u8>) {
+        // A block has so many positions, in a logarithm.
+        const BLOCK: u32 = 11;
+        let (rows, _) = values.as_chunks::<ROW>();
+        let (mut codes, mut patterns) = (values.to_vec(), rows.to_vec());
+        codes.sort_unstable();
+        codes.dedup();
+        patterns.sort_unstable();
+        patterns.dedup();
+        let number = |row| patterns.binary_search(row).unwrap();
+        let numbers: Vec<_> = rows.iter().map(number).collect();
+        // All strings are as long. What is left over of them is the last pattern too.
+        let count = patterns.len().next_power_of_two().max(2);
+        let length = count.ilog2();
+        patterns.resize(count, patterns[patterns.len() - 1]);
+
+        let mut bytes = Vec::new();
+        for value in &codes {
+            // The only value of a code, without a string and without hints
+            bytes.extend([i16::MAX.to_le_bytes(); 32].as_flattened());
+            bytes.extend(value.to_le_bytes());
+            bytes.resize(bytes.len().next_multiple_of(CODE), 0);
+        }
+        let cell = codes.len().next_power_of_two().ilog2() as usize;
+        let mut cells = vec![0; count * ROW / 8 * cell];
+        for (i, value) in patterns.as_flattened().iter().enumerate() {
+            let code = codes.binary_search(value).unwrap();
+            for bit in (0..cell).filter(|bit| code >> bit & 1 > 0) {
+                let at = i * cell + bit;
+                cells[at / 8] |= 1 << (at % 8);
+            }
+        }
+        bytes.extend(cells);
+
+        let mut blocks = Vec::new();
+        for (i, rows) in numbers.chunks((1 << BLOCK) / ROW).enumerate() {
+            // Without bits each row has the first pattern.
+            let (turn, own) = match rows.iter().all(|&number| number == 0) {
+                true => (0, Vec::new()),
+                false => strings(i * (1 << BLOCK) / ROW, rows, length),
+            };
+            let entry = turn | ((own.len() / UNIT) as u64) << TURNS;
+            let at = (blocks.len() / UNIT) as u64;
+            bytes.extend((entry | at << (TURNS + FIRST_BITS + SECOND_BITS)).to_le_bytes());
+            blocks.extend(own);
+        }
+
+        let mut about = (begin as u64).to_le_bytes().to_vec();
+        about.extend(((blocks.len() / UNIT) as u64).to_le_bytes());
+        about.extend((codes.len() as u16).to_le_bytes());
+        about.extend([BLOCK as u8, 0]);
+        let of = |bits| if bits == length { count as u16 } else { 0 };
+        about.extend((1..=LONGEST).flat_map(|bits| of(bits).to_le_bytes()));
+        bytes.extend(blocks);
+        (about, bytes)
+    }
+
+    /// The bytes in which rows from the number `first` on find their patterns' numbers by a
+    /// hash, as strings of so many bits, and which hash that is
+    fn strings(first: usize, patterns: &[usize], length: u32) -> (u64, Vec<u8>) {
+        let least = (patterns.len() * length as usize / 8)
+            .max(LEAST)
+            .div_ceil(UNIT);
+        let mut ways = (least..).flat_map(|units| (0..1 << TURNS).map(move |turn| (turn, units)));
+        let found = ways.find_map(|(turn, units)| {
+            let rows = (first..).zip(patterns);
+            let wanted = rows.flat_map(|(row, pattern)| {
+                let key = row_key(row, 16 * turn);
+                let (from, runs, [one, two]) = spread(key, UNIT * units);
+                // A string's first bit is the last of `LONGEST`.
+                (0..length).map(move |i| {
+                    let bit = LONGEST - length + i;
+                    let runs = runs.iter().enumerate().map(|(run, byte)| {
+                        let within = if run < 4 { one } else { two } + bit;
+                        8 * (from + byte) + within as usize
+                    });
+                    let own = key >> 32 >> bit & 1;
+                    (runs.collect(), (pattern >> i & 1) as u64 != own)
+                })
+            });
+            let bits = solved(8 * UNIT * units, wanted)?;
+            let byte = |bits: &[bool]| (0..8).fold(0, |all, i| all | u8::from(bits[i]) << i);
+            Some((turn.into(), bits.chunks(8).map(byte).collect()))
+        });
+        found.unwrap()
+    }
+
+    /// So many bits of which those named add up to what is wanted, without a carry, if there
+    /// are any
+    fn solved(count: usize, wanted: impl Iterator<Item = (Vec<usize>, bool)>) -> Option<Vec<bool>> {
+        // By its first bit, what has to add up to what
+        let mut all: Vec<Option<(Vec<u64>, bool)>> = vec![None; count];
+        for (bits, mut sum) in wanted {
+            let mut own = vec![0u64; count.div_ceil(64)];
+            bits.iter().for_each(|bit| own[bit / 64] ^= 1 << (bit % 64));
+            loop {
+                let Some(word) = own.iter().position(|&word| word > 0) else {
+                    if sum {
+                        return None;
+                    }
+                    break;
+                };
+                match &mut all[64 * word + own[word].trailing_zeros() as usize] {
+                    Some((other, its)) => {
+                        let both = own.iter_mut().zip(other);
+                        both.for_each(|(own, other)| *own ^= *other);
+                        sum ^= *its;
+                    }
+                    open => {
+                        *open = Some((own, sum));
+                        break;
+                    }
+                }
+            }
+        }
+        // From the last one on, where those after the first bit are settled
+        let mut found = vec![false; count];
+        for (at, own) in all.iter().enumerate().rev() {
+            if let Some((own, sum)) = own {
+                let later = (at + 1..count).filter(|bit| own[bit / 64] >> (bit % 64) & 1 > 0);
+                found[at] = later.fold(*sum, |sum, bit| sum ^ found[bit]);
+            }
+        }
+        Some(found)
     }
 
     /// Writes KPvK for Atomic, where White wins in so many moves more, if at all, by
@@ -434,6 +673,9 @@ pub(crate) mod tests {
         /// By `Solved::at`, the score of a position as `probe_dtw` gives it. None
         /// where a pawn cannot stand, or both pieces on one square.
         scores: Vec<Option<Value>>,
+        /// Within how many plies its winner can force a capture, a pawn move or the
+        /// game's end, and win from there.
+        zeroing: Vec<u16>,
         /// Whether the side to move takes there.
         takes: Vec<bool>,
     }
@@ -471,10 +713,11 @@ pub(crate) mod tests {
         }
 
         /// Each position takes its score from those a move later, until none
-        /// changes. At first all are draws.
+        /// changes. At first all are draws. Then the same for the plies.
         fn new() -> Solved {
             let size = 2 * 6 * 6 * 64 * 64;
             let (mut scores, mut takes) = (vec![None; size], vec![false; size]);
+            let mut zeroing = vec![0; size];
             let (mut open, mut next) = (Vec::new(), Vec::new());
             let mut scratch = Default::default();
             for placement in Solved::all() {
@@ -494,13 +737,15 @@ pub(crate) mod tests {
                 });
                 let first = next.len();
                 for &m in &moves {
+                    let pawn = pos.moved_piece(m).type_of() == PAWN;
                     pos.make_move(m, &mut scratch);
                     if pos.count_both(ALL_PIECES) == 2 {
-                        next.push(Solved::at(Solved::placement(&pos)));
+                        next.push((Solved::at(Solved::placement(&pos)), pawn));
                     } else {
                         // It took the last piece, which wins for the other side.
                         takes[own] = true;
                         scores[own] = Some(mated_in(1));
+                        zeroing[own] = 1;
                     }
                     pos.undo_move(m);
                 }
@@ -512,12 +757,32 @@ pub(crate) mod tests {
             while std::mem::take(&mut changed) {
                 for (own, moves) in &open {
                     let after = next[moves.clone()].iter();
-                    let best = after.map(|&at| before::<DTW>(scores[at].unwrap())).max();
+                    let best = after.map(|&(at, _)| before::<DTW>(scores[at].unwrap()));
+                    let best = best.max();
                     changed |= scores[*own] != best;
                     scores[*own] = best;
                 }
             }
-            Solved { scores, takes }
+            changed = true;
+            while std::mem::take(&mut changed) {
+                for (own, moves) in &open {
+                    let wins = match scores[*own].unwrap() {
+                        VALUE_DRAW => continue,
+                        score => score > VALUE_DRAW,
+                    };
+                    let after = next[moves.clone()].iter();
+                    let after = after.filter(|(at, _)| !wins || scores[*at] < Some(VALUE_DRAW));
+                    let after = after.map(|&(at, pawn)| if pawn { 1 } else { 1 + zeroing[at] });
+                    let plies = if wins { after.min() } else { after.max() };
+                    changed |= zeroing[*own] != plies.unwrap();
+                    zeroing[*own] = plies.unwrap();
+                }
+            }
+            Solved {
+                scores,
+                zeroing,
+                takes,
+            }
         }
 
         /// Writes the tables of all these endings. What a probe has to look up
@@ -530,6 +795,7 @@ pub(crate) mod tests {
                     (counts[0][white], counts[1][black]) = (1, 1);
                     let order = order(&counts);
                     let mut values = [WRONG; 2].map(|wrong| vec![wrong; order.positions()]);
+                    let mut plies = vec![WRONG; order.positions()];
                     for (on, at) in (0..64 * 64).map(|both| (both / 64, both % 64)) {
                         for (to_move, values) in values.iter_mut().enumerate() {
                             let own = Solved::at(([white, on], [black, at], to_move));
@@ -537,29 +803,37 @@ pub(crate) mod tests {
                                 continue;
                             };
                             let square = |side, _| 1 << if side == 0 { on } else { at };
+                            let number = order.number(false, square);
                             let moves = plies_to_mate(score) as u16 / 2;
-                            values[order.number(false, square)] = match score.signum() {
+                            values[number] = match score.signum() {
                                 0 => 0,
                                 1 => 2 * moves + 1,
                                 _ => 2 * moves + 2,
                             };
+                            let own = self.zeroing[own];
+                            if to_move == 0 && own > 2 + u16::from(score < VALUE_DRAW) {
+                                plies[number] = own;
+                            }
                         }
                     }
+                    let (ending, alike) = (reader::name(&counts), white == black);
                     for &kind in kinds {
-                        write(
-                            dir,
-                            "antichess",
-                            &reader::name(&counts),
-                            kind,
-                            |to_move, at| {
-                                match (kind, values[to_move][at]) {
-                                    (Kind::Dtw, value) => value,
-                                    // None of these takes more than 50 moves.
-                                    (Kind::Wdl, 0) => 0,
-                                    (Kind::Wdl, value) => 2 - value % 2,
-                                }
-                            },
-                        );
+                        let value = |place: usize, at: usize| match (kind, values[place][at]) {
+                            (Kind::Dtw, value) => value,
+                            // None of these takes more than 50 moves.
+                            (Kind::Wdl, 0) => 0,
+                            (Kind::Wdl, value) => 2 - value % 2,
+                            // Those of either side at the first one's turns
+                            _ if values[0][at] % 2 == 1 - place as u16 => plies[at],
+                            _ => WRONG,
+                        };
+                        // Each win takes as long by the 50-move rule, if it stands.
+                        let places: &[usize] = match kind {
+                            Kind::Dtw50 => &[],
+                            _ if alike => &[0],
+                            _ => &[0, 1],
+                        };
+                        write_places(dir, "antichess", &ending, kind, places, value);
                     }
                 }
             }
@@ -575,14 +849,15 @@ pub(crate) mod tests {
     #[test]
     fn probes_tell_every_antichess_position_of_two_pieces() {
         let dir = test_directory("varibases-two");
-        SOLVED.write(&dir, &[Kind::Wdl, Kind::Dtw]);
+        SOLVED.write(&dir, &KINDS);
         let tables = Varibases::new::<Antichess>(std::slice::from_ref(&dir));
-        let info = "Found 21 WDL and 21 DTW varibases files (up to 2-man).";
+        let info = "Found 21 WDL, 21 DTW, 21 DTZ and 21 DTW50 varibases files (up to 2-man).";
         assert_eq!(tables.info().as_deref(), Some(info));
 
-        let mut longest = 0;
+        let (mut longest, mut in_time) = (0, 0);
         for placement in Solved::all() {
-            let Some(score) = SOLVED.scores[Solved::at(placement)] else {
+            let own = Solved::at(placement);
+            let Some(score) = SOLVED.scores[own] else {
                 continue;
             };
             let fen = Solved::fen(placement);
@@ -597,8 +872,27 @@ pub(crate) mod tests {
             if score != VALUE_DRAW {
                 longest = longest.max(plies_to_mate(score));
             }
+            // For the other probes, which take longer, a part of them will do.
+            if !own.is_multiple_of(7) {
+                continue;
+            }
+            let zeroing = i32::from(SOLVED.zeroing[own]);
+            let dtz = Some(score.signum() * zeroing.max(1));
+            assert_eq!(tables.probe_dtz::<Antichess>(&mut pos), dtz, "{fen}");
+            if score == VALUE_DRAW || zeroing == 0 {
+                continue;
+            }
+            // The 50-move rule either leaves such a win as it is or draws.
+            for (left, by_rule) in [(zeroing, score), (zeroing - 1, VALUE_DRAW)] {
+                let fen = fen.replace(" 0 1", &format!(" {} 1", 100 - left));
+                let mut pos = Position::from_fen(&fen, false).unwrap();
+                let told = tables.probe_by_rule::<Antichess>(&mut pos);
+                assert_eq!(told, Some(by_rule), "{fen}");
+            }
+            in_time += u32::from(plies_to_mate(score) > zeroing);
         }
         assert!((20..100).contains(&longest), "{longest}");
+        assert!(in_time > 1000, "{in_time}");
         drop(tables);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -667,7 +961,7 @@ pub(crate) mod tests {
         }
         let paths = [one, two];
         let tables = Varibases::new::<Atomic>(&paths);
-        let info = "Found 0 WDL and 2 DTW varibases files (up to 3-man).";
+        let info = "Found 0 WDL, 2 DTW, 0 DTZ and 0 DTW50 varibases files (up to 3-man).";
         assert_eq!(tables.info().as_deref(), Some(info));
         let dtw = |fen: &str| tables.probe_dtw::<Atomic>(&mut atomic(fen));
         assert_eq!(dtw("7k/8/8/8/8/8/Q7/K7 w - - 0 1"), Some(mate_in(7)));
@@ -681,6 +975,49 @@ pub(crate) mod tests {
 
         drop(tables);
         let _ = paths.map(std::fs::remove_dir_all);
+    }
+
+    /// Makes tables of version 1 of the format from the files of these names.
+    pub(crate) fn make_old(dir: &Path, is_old: impl Fn(&str) -> bool) {
+        for file in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            if is_old(file.file_name().to_str().unwrap()) {
+                let mut bytes = std::fs::read(file.path()).unwrap();
+                bytes["varibases ".len()] = b'1';
+                std::fs::write(file.path(), bytes).unwrap();
+            }
+        }
+    }
+
+    /// All tables of another version count as missing, and the first one met is told of.
+    #[test]
+    fn tables_of_another_version_count_as_missing() {
+        let dir = test_directory("varibases-old");
+        for (ending, moves) in [("KQvK", 2), ("KRvK", 3), ("KBvK", 4), ("KNvK", 5)] {
+            write(&dir, "atomic", ending, Kind::Dtw, first_wins(moves));
+        }
+        make_old(&dir, |name| !name.contains(['Q', 'R']));
+        let mut tables = Varibases::new::<Atomic>(std::slice::from_ref(&dir));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let hear = heard.clone();
+        tables.tell_of_other_versions(Arc::new(move |line| {
+            hear.lock().unwrap().push(line.to_string());
+        }));
+        let dtw = |piece: &str| {
+            let fen = format!("7k/8/8/8/8/8/{piece}7/K7 w - - 0 1");
+            tables.probe_dtw::<Atomic>(&mut atomic(&fen))
+        };
+        assert_eq!([dtw("Q"), dtw("R")], [Some(mate_in(3)), Some(mate_in(5))]);
+        assert!(heard.lock().unwrap().is_empty());
+        assert_eq!([dtw("B"), dtw("N"), dtw("B")], [None; 3]);
+        let told = format!(
+            "{}: its format is version 1, and this program reads version {VERSION}. \
+             Such tables count as missing.",
+            dir.join("KBvK.atomic.dtw.vbt").display()
+        );
+        assert_eq!(*heard.lock().unwrap(), [told]);
+
+        drop(tables);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// An outcome tells what the 50-move rule leaves. A distance of more than 100
@@ -798,6 +1135,68 @@ pub(crate) mod tests {
             let mut ranks: Vec<_> = moves.iter().map(|m| m.tb_rank).collect();
             ranks.dedup();
             assert_eq!(ranks.len(), 5, "{ranks:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// With every kind of table a win on the board that comes late for the 50-move
+    /// rule counts as it stands: longer than without it, or as a draw. DTZ tables
+    /// without the lengths tell no more than who wins.
+    #[test]
+    fn a_late_win_on_the_board_goes_by_every_kind_of_table() {
+        let dir = test_directory("varibases-late");
+        for (ending, moves) in [("KPvK", 20), ("KQvK", 45)] {
+            write(&dir, "atomic", ending, Kind::Dtw, first_wins(moves));
+            write(&dir, "atomic", ending, Kind::Wdl, |to_move, _| {
+                1 + to_move as u16
+            });
+        }
+        write(&dir, "atomic", "KNvK", Kind::Dtw, |_, _| 0);
+        write(&dir, "atomic", "KNvK", Kind::Wdl, |_, _| 0);
+        // The pawn's side wins at its own turns, or by the losses at the other's.
+        write_places(&dir, "atomic", "KPvK", Kind::Dtz, &[0], |_, _| 22);
+        write_steps(&dir, "atomic", "KPvK");
+
+        // The king may step before the pawn, and then the table tells the plies.
+        let board = |count| atomic(&format!("8/Pk6/8/8/8/8/8/K7 w - - {count} 100"));
+        let ranked = |count| {
+            let tables = Tables::<Atomic>::new(dir.to_str().unwrap());
+            let mut pos = board(count);
+            let moves = MoveList::new::<ALL>(&pos);
+            let moves = moves.iter().copied().map(RootMove::new);
+            let mut moves: Vec<_> = moves
+                .filter(|m| ["a1b1", "a7a8n", "a7a8q"].contains(&&*move_to_uci(m.pv[0], false)))
+                .collect();
+            let options = SyzygyOptions::default();
+            let config = tables.rank_root_moves(&options, &mut pos, &mut moves, true, &|| false);
+            assert!(config.root_in_tb && config.dtz_ranked);
+            let ranked = moves.iter();
+            let ranked = ranked.map(|m| (move_to_uci(m.pv[0], false), m.tb_score));
+            ranked.collect::<Vec<_>>()
+        };
+        let expected = |all: [(&str, Value); 3]| all.map(|(m, score)| (m.to_owned(), score));
+        let (queen, knight) = (("a7a8q", mate_in(91)), ("a7a8n", VALUE_DRAW));
+        for (count, plies) in [(59, 41), (66, 41), (67, 43), (72, 43), (73, 47), (76, 47)] {
+            let king = ("a1b1", mate_in(plies));
+            assert_eq!(ranked(count), expected([king, queen, knight]), "{count}");
+        }
+        let king = ("a1b1", VALUE_DRAW + 2);
+        assert_eq!(ranked(77), expected([queen, king, knight]));
+
+        std::fs::remove_file(dir.join("KPvK.atomic.dtw50.vbt")).unwrap();
+        let (queen, king) = (("a7a8q", VALUE_TB), ("a1b1", VALUE_TB));
+        assert_eq!(ranked(67), expected([queen, king, knight]));
+
+        // Of a win that the rule draws the tables tell no plies.
+        write(&dir, "atomic", "KPvK", Kind::Wdl, |to_move, _| {
+            3 + to_move as u16
+        });
+        let tables = Tables::<Atomic>::new(dir.to_str().unwrap());
+        for (side, dtz) in [("w", 101), ("b", -101)] {
+            let mut pos = atomic(&format!("8/1k6/8/8/8/8/P7/K7 {side} - - 0 1"));
+            let mut state = ProbeState::Fail;
+            assert_eq!(tables.probe_dtz(&mut pos, &mut state), dtz);
+            assert_eq!(state, ProbeState::Ok);
         }
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -224,7 +224,9 @@ impl<const VARIANT_HASH: u32> Network<VARIANT_HASH> {
     /// A network whose parameters are all zero.
     pub fn zeroed() -> LargePageBox<Self> {
         // SAFETY: the network's parameters are integers.
-        unsafe { LargePageBox::zeroed() }
+        let mut network = unsafe { LargePageBox::<Self>::zeroed() };
+        network.feature_transformer.clear_weights();
+        network
     }
 
     /// A network whose parameters are all zero, which stores `stored` of
@@ -252,7 +254,8 @@ impl<const VARIANT_HASH: u32> Network<VARIANT_HASH> {
             return None;
         }
 
-        let mut network = Self::zeroed();
+        // SAFETY: the network's parameters are integers, read below.
+        let mut network = unsafe { LargePageBox::<Self>::zeroed() };
         if !network.read_layer_stack_table(&mut reader) {
             return None;
         }
@@ -503,29 +506,17 @@ mod tests {
     /// table says, and no other format reads it.
     #[test]
     fn atomic_files_are_read_whole_or_refused() {
+        use crate::misc::Prng;
         use crate::nnue::atomic::{ATOMIC_HASH, AtomicNetwork};
         use crate::nnue::common::Reader;
-        use crate::nnue::feature_transformer::{PSQ_DIMENSIONS, THREAT_AND_PP_DIMENSIONS};
+        use crate::nnue::feature_transformer::FileParameters;
 
         let mut network = AtomicNetwork::zeroed_with_stacks(40);
-        // Values in every permuted block of the biases and of both kinds of
-        // weights, to see that writing undoes the permutations, in the last
-        // threat rows, the pawn pairs', and in each stored stack.
-        let ft = &mut network.feature_transformer;
-        for (i, value) in ft.biases.0.iter_mut().enumerate() {
-            *value = i as i16;
-        }
-        let threat_weights = &mut ft.threat_and_pp_weights.0;
-        for (i, value) in threat_weights[..8192].iter_mut().enumerate() {
-            *value = i as i8;
-        }
-        let last = threat_weights.len() - 8192;
-        for (i, value) in threat_weights[last..].iter_mut().enumerate() {
-            *value = ((i % 255) as u8 + 1) as i8;
-        }
-        for (i, value) in ft.weights.0[..8192].iter_mut().enumerate() {
-            *value = (i as i8).wrapping_neg();
-        }
+        // Values in every parameter of the feature transformer, to see that
+        // writing undoes what reading does to them, and in each stored
+        // stack.
+        let parameters = FileParameters::random(&mut Prng::new(20261229));
+        parameters.load(&mut network.feature_transformer);
         for (s, stack) in network.network[..40].iter_mut().enumerate() {
             let mut bytes = Vec::new();
             stack.write_parameters(&mut bytes);
@@ -557,22 +548,15 @@ mod tests {
         assert_eq!(word(table), LAYER_STACK_TABLE_HASH);
         assert_eq!(word(table + 4), RAW_LAYER_STACKS as u32);
         assert_eq!(word(table + 8), 40);
-        // The biases come first after the table and the transformer's hash,
-        // in their order, then the threat weights, by feature, the pairs'
-        // last, then the piece-square weights, then the 40 stacks.
-        let biases = table + 12 + 2 * RAW_LAYER_STACKS + 4;
-        assert_eq!(&file[biases..][..6], &[0, 0, 1, 0, 2, 0]);
-        let threats = biases + 2 * L1;
-        assert_eq!(&file[threats..][..3], &[0, 1, 2]);
-        let psq = threats + THREAT_AND_PP_DIMENSIONS * L1;
-        assert!(file[psq - 8192..psq].iter().all(|&b| b != 0));
-        assert_eq!(&file[psq..][..3], &[0, 255, 254]);
+        // The transformer's parameters come after the table and its hash: the
+        // biases, the threats' weights, the pairs' and the piece-squares',
+        // then the 40 stacks.
+        let start = table + 12 + 2 * RAW_LAYER_STACKS + 4;
+        let end = start + 2 * L1 + INPUT_DIMENSIONS * L1;
+        assert!(file[start..end] == *parameters.bytes());
         let mut stack = Vec::new();
         read.network[0].write_parameters(&mut stack);
-        assert_eq!(
-            file.len(),
-            psq + PSQ_DIMENSIONS * L1 + 40 * (4 + stack.len())
-        );
+        assert_eq!(file.len(), end + 40 * (4 + stack.len()));
 
         assert!(AtomicNetwork::read(&file[..file.len() - 1]).is_none());
         assert!(AtomicNetwork::read(&[&file[..], &[0]].concat()).is_none());

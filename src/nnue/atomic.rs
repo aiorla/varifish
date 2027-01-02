@@ -15,7 +15,8 @@
 
 use crate::bitboard::{Bitboard, square_bb};
 use crate::memory::LargePageBox;
-use crate::nnue::accumulator::{AccumulatorStack, MoveRecord, PsqIndexList};
+use crate::nnue::accumulator::{AccumulatorStack, MoveRecord, ROOT_KEY};
+use crate::nnue::common::RowLists;
 use crate::nnue::eval_file::NetworkFile;
 use crate::nnue::features::k32h3;
 use crate::nnue::features::{full_threats, pp_3wide};
@@ -56,10 +57,6 @@ impl NetworkFile for AtomicNetwork {
     }
 }
 
-/// The threat and pawn-pair features an Atomic move removes or adds: at
-/// most one for each threat it records, and the pairs of at most two pawns.
-pub type AtomicChangedThreats = crate::misc::ValueList<u16, MAX_ATOMIC_DIRTY_THREATS>;
-
 /// What a state of the stack records of an Atomic move: what it changed,
 /// the threats among them, in a list of the state's own that the dirties
 /// point the move to, and the pawns of each color before it, for the pawn
@@ -99,12 +96,19 @@ impl AtomicRecord {
 
 impl MoveRecord for AtomicRecord {
     type Dirties = AtomicDirties;
-    type ChangedThreats = AtomicChangedThreats;
 
     #[inline(always)]
     fn reset(&mut self) {
-        self.dirties = AtomicDirties::default();
+        self.dirties = AtomicDirties {
+            key: ROOT_KEY,
+            ..AtomicDirties::default()
+        };
         self.threats.clear();
+    }
+
+    #[inline(always)]
+    fn key(&self) -> Key {
+        self.dirties.key
     }
 
     /// Records the pawns of `pos`, for the pawn pairs, and points the move
@@ -164,110 +168,40 @@ impl MoveRecord for AtomicRecord {
     }
 
     /// The moved piece, from its square to its destination unless a capture
-    /// explodes it, the captured piece, the pieces the capture explodes, and
-    /// the rook of castling or the piece a pawn promotes to.
+    /// explodes it, the captured piece, the rook of castling or the piece a
+    /// pawn promotes to, and the pieces a capture explodes.
     #[inline(always)]
-    fn append_changed_psq_indices<V: crate::variant::Variant>(
+    fn list_changed_psq_rows<V: crate::variant::Variant>(
         &self,
         perspective: Color,
         ksq: Square,
-        removed: &mut PsqIndexList,
-        added: &mut PsqIndexList,
+        weights: *const i8,
+        lists: &mut RowLists,
+        take_back: bool,
     ) {
-        let dp = &self.dirties.dirty_piece;
-        removed.push(k32h3::make_index(perspective, dp.from, dp.pc, ksq));
-        if dp.to != Square::NONE {
-            added.push(k32h3::make_index(perspective, dp.to, dp.pc, ksq));
-        }
-        if dp.remove_sq != Square::NONE {
-            removed.push(k32h3::make_index(
-                perspective,
-                dp.remove_sq,
-                dp.remove_pc,
-                ksq,
-            ));
-        }
-        if dp.add_sq != Square::NONE {
-            added.push(k32h3::make_index(perspective, dp.add_sq, dp.add_pc, ksq));
-        }
+        let diff = &self.dirties.dirty_piece;
+        k32h3::list_changed_rows::<V>(perspective, ksq, diff, weights, lists, take_back);
         for (pc, s) in self.dirties.blast.iter() {
-            removed.push(k32h3::make_index(perspective, s, pc, ksq));
+            k32h3::list_row(perspective, ksq, (s, pc), weights, lists, take_back);
         }
     }
 
     #[inline(always)]
-    fn append_changed_threat_indices(
+    fn list_changed_threat_rows(
         &self,
         perspective: Color,
         ksq: Square,
-        removed: &mut AtomicChangedThreats,
-        added: &mut AtomicChangedThreats,
-        prefetch_base: *const i8,
-        prefetch_stride: usize,
+        weights: *const i8,
+        lists: &mut RowLists,
+        take_back: bool,
     ) {
-        full_threats::append_changed_indices(
-            perspective,
-            ksq,
-            &self.threats,
-            removed,
-            added,
-            prefetch_base,
-            prefetch_stride,
-        );
+        full_threats::list_changed_rows(perspective, ksq, &self.threats, weights, lists, take_back);
         let dp = &self.dirties.dirty_piece;
         if dp.pc.type_of() == PAWN
             || (dp.remove_sq != Square::NONE && dp.remove_pc.type_of() == PAWN)
         {
-            pp_3wide::append_changed_indices(
-                perspective,
-                ksq,
-                &self.pawn_pairs(),
-                removed,
-                added,
-                prefetch_base,
-                prefetch_stride,
-            );
-        }
-    }
-
-    #[inline(always)]
-    fn append_changed_threat_indices_both(
-        &self,
-        white_ksq: Square,
-        black_ksq: Square,
-        removed: &mut [AtomicChangedThreats; COLOR_NB],
-        added: &mut [AtomicChangedThreats; COLOR_NB],
-        prefetch_base: *const i8,
-        prefetch_stride: usize,
-    ) {
-        let [white_removed, black_removed] = removed;
-        let [white_added, black_added] = added;
-        full_threats::append_changed_indices_both(
-            white_ksq,
-            black_ksq,
-            &self.threats,
-            white_removed,
-            white_added,
-            black_removed,
-            black_added,
-            prefetch_base,
-            prefetch_stride,
-        );
-        let dp = &self.dirties.dirty_piece;
-        if dp.pc.type_of() == PAWN
-            || (dp.remove_sq != Square::NONE && dp.remove_pc.type_of() == PAWN)
-        {
-            pp_3wide::append_changed_indices_both(
-                white_ksq,
-                black_ksq,
-                &self.pawn_pairs(),
-                white_removed,
-                white_added,
-                black_removed,
-                black_added,
-                prefetch_base,
-                prefetch_stride,
-            );
+            let pairs = self.pawn_pairs();
+            pp_3wide::list_changed_rows(perspective, ksq, &pairs, weights, lists, take_back);
         }
     }
 }
@@ -284,61 +218,37 @@ mod tests {
     use crate::movegen::{ALL, MoveList};
     use crate::nnue::accumulator::{AccumulatorCaches, UPDATE_PATHS, UPDATES};
     use crate::nnue::architecture::L1;
-    use crate::nnue::feature_transformer::FeatureTransformer;
-    use crate::nnue::features::full_threats::ThreatBoard;
+    use crate::nnue::feature_transformer::FileParameters;
+    use crate::nnue::features::full_threats::{FullThreats, ThreatBoard};
+    use crate::nnue::features::k32h3::K32H3;
     use crate::variant::Atomic;
 
     type ActiveThreatList = full_threats::IndexList;
 
-    /// A network whose feature transformer has random biases and weights,
-    /// over their whole range, so that a feature missed or counted twice
-    /// shows in the accumulations.
-    fn random_network(rng: &mut Prng) -> LargePageBox<AtomicNetwork> {
+    /// A network whose feature transformer has random parameters, and these
+    /// as they lie in its file.
+    fn random_network(rng: &mut Prng) -> (LargePageBox<AtomicNetwork>, FileParameters) {
         let mut network = AtomicNetwork::zeroed_with_stacks(1);
-        let ft = &mut network.feature_transformer;
-        for values in ft.biases.0.chunks_mut(4) {
-            let bits = rng.rand64();
-            for (i, value) in values.iter_mut().enumerate() {
-                *value = (bits >> (16 * i)) as i16;
-            }
-        }
-        for values in ft
-            .weights
-            .0
-            .chunks_mut(8)
-            .chain(ft.threat_and_pp_weights.0.chunks_mut(8))
-        {
-            for (value, byte) in values.iter_mut().zip(rng.rand64().to_le_bytes()) {
-                *value = byte as i8;
-            }
-        }
-        network
+        let file = FileParameters::random(rng);
+        file.load(&mut network.feature_transformer);
+        (network, file)
     }
-
-    use crate::nnue::feature_transformer::in_accumulation_order;
 
     /// The accumulation of a perspective, summed anew from the biases and
     /// the weights of the active features.
-    fn summed(ft: &FeatureTransformer, pos: &Position<Atomic>, perspective: Color) -> [i16; L1] {
-        let mut accumulation = ft.biases.0;
-        let mut add = |row: &[i8]| {
-            for (value, &weight) in accumulation.iter_mut().zip(&in_accumulation_order(row)) {
-                *value = value.wrapping_add(i16::from(weight));
-            }
-        };
+    fn summed(file: &FileParameters, pos: &Position<Atomic>, perspective: Color) -> [i16; L1] {
         let ksq = pos.king_square(perspective);
-        let psq_block = k32h3::block_of(pos, perspective);
-        for sq in pos.pieces() {
-            let index = usize::from(k32h3::make_index(perspective, sq, pos.piece_on(sq), ksq));
-            add(&ft.psq_weights(psq_block)[index * L1..][..L1]);
-        }
+        let block = K32H3::block_offset(k32h3::block_of(pos, perspective));
+        let index = |sq| k32h3::make_index(perspective, sq, pos.piece_on(sq), ksq);
+        let psq: Vec<usize> = pos
+            .pieces()
+            .into_iter()
+            .map(|sq| block + usize::from(index(sq)))
+            .collect();
         let mut active = ActiveThreatList::new();
-        full_threats::append_active_indices_of(perspective, pos, &mut active);
-        pp_3wide::append_active_indices_of(perspective, pos, &mut active);
-        for &index in &active {
-            add(&ft.threat_and_pp_weights.0[usize::from(index) * L1..][..L1]);
-        }
-        accumulation
+        full_threats::append_active_indices(perspective, pos, &mut active);
+        pp_3wide::append_active_indices(perspective, pos, &mut active);
+        file.sum(&psq, active.as_slice())
     }
 
     /// Starts, from openings full of captures to endgames
@@ -395,7 +305,7 @@ mod tests {
     #[test]
     fn incremental_updates_match_sums_from_scratch() {
         let mut rng = Prng::new(20261104);
-        let network = random_network(&mut rng);
+        let (network, file) = random_network(&mut rng);
         let ft = &network.feature_transformer;
         let mut caches = AccumulatorCaches::new(&network);
         let mut stack = AtomicAccumulators::new();
@@ -406,7 +316,8 @@ mod tests {
             stack.evaluate(pos, ft, &mut caches);
             for perspective in [WHITE, BLACK] {
                 assert!(
-                    stack.latest().accumulation[perspective.idx()] == summed(ft, pos, perspective),
+                    stack.latest().accumulation[perspective.idx()]
+                        == summed(&file, pos, perspective),
                     "the accumulation of {} in {}",
                     ["white", "black"][perspective.idx()],
                     pos.fen()
@@ -461,7 +372,7 @@ mod tests {
     /// Each position of the lines is evaluated after the one before it.
     fn lines_update_both_sides(lines: &[(&str, &str)]) {
         let mut rng = Prng::new(20261105);
-        let network = random_network(&mut rng);
+        let (network, file) = random_network(&mut rng);
         let ft = &network.feature_transformer;
         let mut caches = AccumulatorCaches::new(&network);
         let mut stack = AtomicAccumulators::new();
@@ -480,7 +391,7 @@ mod tests {
                 for perspective in [WHITE, BLACK] {
                     assert!(
                         stack.latest().accumulation[perspective.idx()]
-                            == summed(ft, &pos, perspective),
+                            == summed(&file, &pos, perspective),
                         "the accumulation of {} after {uci} in {}",
                         ["white", "black"][perspective.idx()],
                         pos.fen()
@@ -547,7 +458,7 @@ mod tests {
     #[test]
     fn delayed_hybrid_updates_match_sums_from_scratch() {
         let mut rng = Prng::new(20261211);
-        let network = random_network(&mut rng);
+        let (network, file) = random_network(&mut rng);
         let ft = &network.feature_transformer;
         let mut caches = AccumulatorCaches::new(&network);
         let mut stack = AtomicAccumulators::new();
@@ -568,7 +479,7 @@ mod tests {
                         for perspective in [WHITE, BLACK] {
                             assert!(
                                 stack.latest().accumulation[perspective.idx()]
-                                    == summed(ft, &pos, perspective),
+                                    == summed(&file, &pos, perspective),
                                 "skip={skip} {} after {uci} in {}",
                                 ["white", "black"][perspective.idx()],
                                 pos.fen()
@@ -580,7 +491,7 @@ mod tests {
                 for perspective in [WHITE, BLACK] {
                     assert!(
                         stack.latest().accumulation[perspective.idx()]
-                            == summed(ft, &pos, perspective),
+                            == summed(&file, &pos, perspective),
                         "final skip={skip} {} in {}",
                         ["white", "black"][perspective.idx()],
                         pos.fen()
@@ -595,8 +506,8 @@ mod tests {
     #[test]
     fn caches_cleared_for_another_network_forget_its_pairs() {
         let mut rng = Prng::new(20261107);
-        let before = random_network(&mut rng);
-        let network = random_network(&mut rng);
+        let (before, _) = random_network(&mut rng);
+        let (network, file) = random_network(&mut rng);
         let ft = &network.feature_transformer;
         let mut caches = AccumulatorCaches::new(&before);
         let mut stack = AtomicAccumulators::new();
@@ -608,7 +519,7 @@ mod tests {
         stack.evaluate(&pos, ft, &mut caches);
         for perspective in [WHITE, BLACK] {
             assert!(
-                stack.latest().accumulation[perspective.idx()] == summed(ft, &pos, perspective)
+                stack.latest().accumulation[perspective.idx()] == summed(&file, &pos, perspective)
             );
         }
     }
@@ -646,7 +557,7 @@ mod tests {
     /// How many times each threat feature of `perspective` is active.
     fn active(board: &KingsOn, perspective: Color) -> HashMap<u16, i32> {
         let mut list = ActiveThreatList::new();
-        full_threats::append_active_indices_of(perspective, board, &mut list);
+        full_threats::append_active_indices(perspective, board, &mut list);
         let mut counts = HashMap::new();
         for &index in &list {
             *counts.entry(index).or_insert(0) += 1;
@@ -695,23 +606,19 @@ mod tests {
                             let kings = [WHITE, BLACK].map(|c| pos.king_square(c));
                             for perspective in [WHITE, BLACK] {
                                 let mut counts = active(&KingsOn(&before, kings), perspective);
-                                let mut removed = AtomicChangedThreats::new();
-                                let mut added = AtomicChangedThreats::new();
-                                let row = [0i8; 1];
-                                full_threats::append_changed_indices(
-                                    perspective,
-                                    kings[perspective.idx()],
-                                    threats,
-                                    &mut removed,
-                                    &mut added,
-                                    row.as_ptr(),
-                                    0,
-                                );
-                                for &index in &removed {
-                                    *counts.entry(index).or_insert(0) -= 1;
-                                }
-                                for &index in &added {
-                                    *counts.entry(index).or_insert(0) += 1;
+                                for dirty in threats {
+                                    let index = full_threats::make_index(
+                                        perspective,
+                                        dirty.pc(),
+                                        dirty.pc_sq(),
+                                        dirty.threatened_sq(),
+                                        dirty.threatened_pc(),
+                                        kings[perspective.idx()],
+                                    );
+                                    if index < FullThreats::DIMENSIONS {
+                                        *counts.entry(index as u16).or_insert(0) +=
+                                            if dirty.add() { 1 } else { -1 };
+                                    }
                                 }
                                 counts.retain(|_, n| *n != 0);
                                 assert_eq!(

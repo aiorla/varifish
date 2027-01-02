@@ -5,8 +5,8 @@
 
 use crate::attacks::*;
 use crate::bitboard::*;
-use crate::movegen::{ALL, CAPTURES, EVASIONS, GenType, Moves, QUIETS};
-use crate::position::{Position, Prefetcher, ZOBRIST, pack_pieces};
+use crate::movegen::{ALL, CAPTURES, EVASIONS, GenType, MoveSink, QUIETS};
+use crate::position::{Position, Prefetcher, ZOBRIST};
 use crate::types::*;
 use crate::variant::{Antichess, Variant};
 
@@ -23,12 +23,12 @@ fn piece_attacks(pc: Piece, s: Square, occupied: Bitboard) -> Bitboard {
 
 /// Emits all five Antichess promotions (Q, R, B, N, K) from `from` to `to`.
 #[inline(always)]
-fn push_promotions(moves: &mut Moves, from: Square, to: Square) {
-    moves.push(Move::make(PROMOTION, from, to, QUEEN));
-    moves.push(Move::make(PROMOTION, from, to, ROOK));
-    moves.push(Move::make(PROMOTION, from, to, BISHOP));
-    moves.push(Move::make(PROMOTION, from, to, KNIGHT));
-    moves.push(Move::make_king_promotion(from, to));
+fn push_promotions(moves: &mut impl MoveSink, from: Square, to: Square) {
+    moves.push(PAWN, Move::make(PROMOTION, from, to, QUEEN));
+    moves.push(PAWN, Move::make(PROMOTION, from, to, ROOK));
+    moves.push(PAWN, Move::make(PROMOTION, from, to, BISHOP));
+    moves.push(PAWN, Move::make(PROMOTION, from, to, KNIGHT));
+    moves.push(PAWN, Move::make_king_promotion(from, to));
 }
 
 /// Returns the promoted piece type of an Antichess move, or `None` if it is
@@ -292,7 +292,7 @@ impl<V: Variant> Position<V> {
 impl Position<Antichess> {
     /// Generates all legal captures (including en passant and 5-way
     /// capture-promotions).
-    fn generate_captures(&self, moves: &mut Moves) {
+    fn generate_captures(&self, moves: &mut impl MoveSink) {
         let us = self.side_to_move;
         let them = !us;
         let enemies = self.pieces_c(them);
@@ -318,18 +318,14 @@ impl Position<Antichess> {
         }
 
         // Standard pawn captures
-        for to in shift(pawns_not_on_7, up_right) & enemies {
-            moves.push(Move::new(to - up_right, to));
-        }
-        for to in shift(pawns_not_on_7, up_left) & enemies {
-            moves.push(Move::new(to - up_left, to));
-        }
+        moves.push_pawns::<Antichess>(shift(pawns_not_on_7, up_right) & enemies, up_right);
+        moves.push_pawns::<Antichess>(shift(pawns_not_on_7, up_left) & enemies, up_left);
 
         // En passant captures
         if self.ep_square() != Square::NONE {
             let ep = self.ep_square();
             for from in pawns_not_on_7 & pawn_attacks(them, ep) {
-                moves.push(Move::make(EN_PASSANT, from, ep, KNIGHT));
+                moves.push(PAWN, Move::make(EN_PASSANT, from, ep, KNIGHT));
             }
         }
 
@@ -337,16 +333,14 @@ impl Position<Antichess> {
         let occupied = self.pieces();
         for pt in [KNIGHT, BISHOP, ROOK, QUEEN, KING] {
             for from in self.pieces_cpt(us, pt) {
-                for to in attacks_bb(pt, from, occupied) & enemies {
-                    moves.push(Move::new(from, to));
-                }
+                moves.push_all(pt, from, attacks_bb(pt, from, occupied) & enemies);
             }
         }
     }
 
     /// Generates all quiet moves (including 5-way quiet promotions). Caller
     /// ensures no captures exist.
-    fn generate_quiets(&self, moves: &mut Moves) {
+    fn generate_quiets(&self, moves: &mut impl MoveSink) {
         let us = self.side_to_move;
         if self.pieces_c(us).is_empty() || self.pieces_c(!us).is_empty() {
             return;
@@ -370,20 +364,14 @@ impl Position<Antichess> {
         // Single and double pawn pushes
         let b1 = shift(pawns_not_on_7, up) & empty;
         let b2 = shift(b1 & t_rank3_bb, up) & empty;
-        for to in b1 {
-            moves.push(Move::new(to - up, to));
-        }
-        for to in b2 {
-            moves.push(Move::new(to - up - up, to));
-        }
+        moves.push_pawns::<Antichess>(b1, up);
+        moves.push_pawns::<Antichess>(b2, up + up);
 
         // Non-pawn quiet moves (including kings)
         let occupied = self.pieces();
         for pt in [KNIGHT, BISHOP, ROOK, QUEEN, KING] {
             for from in self.pieces_cpt(us, pt) {
-                for to in attacks_bb(pt, from, occupied) & empty {
-                    moves.push(Move::new(from, to));
-                }
+                moves.push_all(pt, from, attacks_bb(pt, from, occupied) & empty);
             }
         }
     }
@@ -395,7 +383,7 @@ impl Position<Antichess> {
     /// - `ALL`: captures if any exist, otherwise quiet moves;
     /// - `EVASIONS`: never called (there is no check in Antichess).
     #[inline]
-    pub(crate) fn antichess_generate<const T: GenType>(&self, moves: &mut Moves) {
+    pub(crate) fn antichess_generate<const T: GenType>(&self, moves: &mut impl MoveSink) {
         debug_assert!(T != EVASIONS);
         if self.pieces_c(WHITE).is_empty() || self.pieces_c(BLACK).is_empty() {
             return;
@@ -407,9 +395,9 @@ impl Position<Antichess> {
                 self.generate_quiets(moves);
             }
         } else if T == ALL {
-            let start = moves.len();
+            let start = moves.written();
             self.generate_captures(moves);
-            if moves.len() == start {
+            if moves.written() == start {
                 self.generate_quiets(moves);
             }
         }
@@ -622,6 +610,7 @@ impl Position<Antichess> {
         st.rep_window += 1;
 
         let Dirties {
+            key: dirty_key,
             dirty_piece: dp,
             dirty_threats: dts,
             dirty_pawn_pairs: dpps,
@@ -730,6 +719,7 @@ impl Position<Antichess> {
         prefetcher.prefetch(st, pc, to);
 
         st.key = k;
+        *dirty_key = k;
 
         let to_pc = match promo_pt {
             Some(pt) => make_piece(us, pt),
@@ -750,11 +740,11 @@ impl Position<Antichess> {
         st.checkers_bb = Bitboard::EMPTY;
         self.side_to_move = !self.side_to_move;
 
-        self.set_extra_bitboards(st);
-        st.piece_placement = pack_pieces(&self.board);
+        st.clear_extra_bitboards();
+        st.mv = m;
 
-        // SAFETY: this is the pending state and the window grew by at most one ply.
-        unsafe { self.push_next_state(st) };
+        // SAFETY: the state is complete, and the window grew by at most one ply.
+        unsafe { self.push_next_state() };
 
         debug_assert_eq!(self.check(), Ok(()));
 

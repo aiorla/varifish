@@ -7,8 +7,8 @@
 use crate::attacks::between_bb;
 use crate::bitboard::*;
 use crate::misc::Prng;
-use crate::movegen::{ALL, CAPTURES, EVASIONS, GenType, Moves, QUIETS};
-use crate::position::{PIECE_TO_CHAR, Position, Prefetcher, ZOBRIST, pack_pieces};
+use crate::movegen::{ALL, CAPTURES, EVASIONS, GenType, MoveSink, QUIETS};
+use crate::position::{PIECE_TO_CHAR, Position, Prefetcher, ZOBRIST};
 use crate::types::*;
 use crate::variant::{Crazyhouse, Variant};
 
@@ -260,7 +260,7 @@ pub(crate) fn write_hand_fen(extra: &CrazyhouseState, out: &mut String) {
 /// Appends drop moves for `us` onto `target` squares (`!occupied` when not in
 /// check, or interposition squares when in single check).
 #[inline(always)]
-fn append_drops(extra: &CrazyhouseState, us: Color, target: Bitboard, moves: &mut Moves) {
+fn append_drops(extra: &CrazyhouseState, us: Color, target: Bitboard, moves: &mut impl MoveSink) {
     if !extra.has_any(us) || target.is_empty() {
         return;
     }
@@ -268,15 +268,12 @@ fn append_drops(extra: &CrazyhouseState, us: Color, target: Bitboard, moves: &mu
         if extra.count(us, pt) == 0 {
             continue;
         }
-        let mut squares = if pt == PAWN {
+        let squares = if pt == PAWN {
             target & !(RANK_1_BB | RANK_8_BB)
         } else {
             target
         };
-        while squares.any() {
-            let to = squares.pop_lsb();
-            moves.push(Move::make_drop(to, pt));
-        }
+        moves.push_drops(pt, squares);
     }
 }
 
@@ -315,7 +312,7 @@ impl<V: Variant> Position<V> {
 impl Position<Crazyhouse> {
     /// Appends the legal Crazyhouse moves of kind `T` to `moves`.
     #[inline]
-    pub(crate) fn crazyhouse_generate<const T: GenType>(&self, moves: &mut Moves) {
+    pub(crate) fn crazyhouse_generate<const T: GenType>(&self, moves: &mut impl MoveSink) {
         if T == CAPTURES {
             crate::movegen::generate::<CAPTURES, Crazyhouse>(self, moves);
         } else if T == QUIETS {
@@ -376,7 +373,7 @@ impl Position<Crazyhouse> {
     #[inline]
     pub(crate) fn crazyhouse_gives_check(&self, m: Move) -> bool {
         if m.is_drop() {
-            (self.st().check_squares[m.dropped_piece_type().idx()] & m.to_sq()).any()
+            self.check_squares(m.dropped_piece_type()).has(m.to_sq())
         } else {
             self.chess_gives_check(m)
         }
@@ -418,6 +415,7 @@ impl Position<Crazyhouse> {
         st.rep_window += 1;
 
         let Dirties {
+            key: dirty_key,
             dirty_piece: dp,
             dirty_threats: dts,
             dirty_pawn_pairs: dpps,
@@ -464,6 +462,7 @@ impl Position<Crazyhouse> {
         dp.add_sq = Square::NONE;
 
         st.key = k;
+        *dirty_key = k;
         prefetcher.prefetch(st, pc, to);
 
         self.put_piece(pc, to, Some(dts));
@@ -480,11 +479,11 @@ impl Position<Crazyhouse> {
         );
 
         self.side_to_move = them;
-        self.set_extra_bitboards(st);
-        st.piece_placement = pack_pieces(&self.board);
+        st.clear_extra_bitboards();
+        st.mv = m;
 
-        // SAFETY: this is the pending state and the window grew by at most one ply.
-        unsafe { self.push_next_state(st) };
+        // SAFETY: the state is complete, and the window grew by at most one ply.
+        unsafe { self.push_next_state() };
 
         debug_assert_eq!(self.check(), Ok(()));
 

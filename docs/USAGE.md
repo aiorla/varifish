@@ -61,8 +61,9 @@ You can also pass a single command on the command line. For example,
 ## Varibases tables
 
 For Atomic and Antichess varifish also reads the tables of
-[varibases](https://github.com/aiorla/varibases). Each ending has two files.
-Either kind works alone, together with the other or beside Syzygy's.
+[varibases](https://github.com/aiorla/varibases). Each ending has up to four
+files. The first two kinds work alone, together or beside Syzygy's, and the
+other two add to them.
 
 - `KRPvK.atomic.dtw.vbt` tells in how many moves a side wins. When the root
   position is in these tables, varifish shows the shortest win or the longest
@@ -71,14 +72,21 @@ Either kind works alone, together with the other or beside Syzygy's.
 - `KRPvK.atomic.wdl.vbt` only tells who wins, by the 50-move rule. A lookup
   takes about half as long as in Syzygy's WDL tables, so the search asks these
   first.
+- `KRPvK.atomic.dtz.vbt` tells how soon the winner can force a capture or pawn
+  move and win from there. With the outcomes it does what Syzygy's DTZ tables do.
+- `KRPvK.atomic.dtw50.vbt` tells how many moves longer a win takes when the
+  50-move rule leaves little time. It needs the other three.
 
-The moves to a win leave out the 50-move rule. When it could turn the win into
-a draw, varifish goes by Syzygy's DTZ tables. Without those it searches for a
-win that stands and only reports a mate that it proves. If it finds none, it
-plays the quickest win of the tables.
+The moves to a win in a `dtw` file leave out the 50-move rule. When it could turn
+the win into a draw, varifish shows the shortest win by that rule if it has all
+four files. Otherwise it goes by DTZ tables. Without those it searches for a win
+that stands and only reports a mate that it proves. If it finds none, it plays
+the quickest win of the tables.
 
-varibases has [both to download](https://github.com/aiorla/varibases#download) for
-all endings of up to five pieces, and can make them. Its script gets the 284 MB
+varibases has [all four to download](https://github.com/aiorla/varibases#download)
+for all endings of up to five pieces, and can make them, from version 0.3.0 on as
+this varifish needs them. Tables from before that version have another format.
+varifish says so and goes on without them. The script of varibases gets the 251 MB
 that tell who wins in Atomic:
 
 ```sh
@@ -93,7 +101,7 @@ With `make`, `curl` and [Rust](https://rustup.rs):
 
 ```sh
 make build chess-net
-printf 'setoption name EvalFile value nets/chess-c4ea7c94357a.nnue\nbench\nquit\n' | ./varifish
+printf 'setoption name EvalFile value nets/chess-36f9fbc7c134.nnue\nbench\nquit\n' | ./varifish
 ```
 
 `make build` builds for this computer. `make chess-net` downloads the chess
@@ -117,9 +125,11 @@ Run `make help` for other targets. Releases use `ARCH=x86-64-universal`
 or `ARCH=arm64-universal` to bundle builds for different CPUs. On Intel and
 AMD the builds range from `x86-64` to `x86-64-avx512icl`. ARM builds use
 `armv8` or `armv8-dotprod`. On Apple silicon, use `ARCH=apple-silicon`.
-`make bolt` optimises code layout on Linux with LLVM BOLT. `make pgo` uses
-LLVM profile-guided optimisation for one architecture, as on macOS.
-Install `llvm-tools` with `rustup component add llvm-tools` for PGO.
+Two targets run every variant's benchmark to make the build faster.
+`make bolt` has LLVM BOLT lay out the code, on Linux. `make pgo` has LLVM
+optimise it, and needs `rustup component add llvm-tools`. Releases use
+`make bolt` on Linux x86-64, `make pgo` on Linux ARM and macOS, and
+`make build` on Windows.
 Run `cargo test` for the test suite.
 
 ## The browser build
@@ -133,7 +143,7 @@ and its workers. The output directory defaults to `web/dist`.
 rustup target add wasm32-wasip1-threads
 make net
 web/build.sh \
-    --network chess=nets/chess-c4ea7c94357a.nnue \
+    --network chess=nets/chess-36f9fbc7c134.nnue \
     --network atomic=nets/atomic-73d9477660ed.nnue \
     --network 3check=nets/3check-ae396b7e8123.nnue \
     --network crazyhouse=nets/crazyhouse-b39a7a9b9831.nnue \

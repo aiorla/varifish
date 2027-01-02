@@ -237,7 +237,7 @@ impl Rays {
                 )
             } else {
                 (
-                    squares,
+                    _mm512_slli_epi32::<{ DirtyThreat::PC_SQ_OFFSET }>(squares),
                     _mm512_slli_epi32::<{ DirtyThreat::PC_OFFSET }>(pieces),
                 )
             };
@@ -292,7 +292,7 @@ impl Rays {
             let pc = extract(sliders, self.pieces);
             let victim = extract(victims, flip(self.pieces));
             let squares = _mm256_or_si256(
-                from,
+                _mm256_slli_epi32::<{ DirtyThreat::PC_SQ_OFFSET as i32 }>(from),
                 _mm256_slli_epi32::<{ DirtyThreat::THREATENED_SQ_OFFSET as i32 }>(to),
             );
             let pieces = _mm256_or_si256(

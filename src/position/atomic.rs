@@ -24,7 +24,7 @@
 //!   refused, as Lichess and Stockfish's chess refuse such positions.
 
 use super::*;
-use crate::movegen::{CAPTURES, EVASIONS, QUIETS, splat_moves, splat_pawn_moves};
+use crate::movegen::{CAPTURES, EVASIONS, QUIETS};
 use crate::variant::Atomic;
 
 /// The atomic capture values of Atomic-Stockfish's static exchange
@@ -186,32 +186,13 @@ impl<V: Variant> Position<V> {
         self.attackers_to(ksq) & self.pieces_c(!c)
     }
 
-    /// Sets the pinners and the squares from which the side to move would
-    /// give check, as for chess but none while the kings are adjacent or
-    /// either is missing. The squares the other side attacks are computed
-    /// lazily, as for chess.
-    pub(super) fn atomic_set_extra_bitboards(&self, st: &mut StateInfo<V>) {
-        let us = self.side_to_move;
-        let them = !us;
-        st.check_squares = [Bitboard::EMPTY; super::STATE_PIECE_TYPES];
-        if self.has_king(us) && self.has_king(them) {
-            let ksq = self.king_square(them);
-            if !adjacent(ksq, self.king_square(us)) {
-                self.update_slider_blockers(WHITE, st);
-                self.update_slider_blockers(BLACK, st);
-                let (bishop_attacks, rook_attacks) = both_attacks_bb(ksq, self.pieces());
-                st.check_squares[PAWN.idx()] = pawn_attacks(them, ksq);
-                st.check_squares[KNIGHT.idx()] = pseudo_attacks(KNIGHT, ksq);
-                st.check_squares[BISHOP.idx()] = bishop_attacks;
-                st.check_squares[ROOK.idx()] = rook_attacks;
-                st.check_squares[QUEEN.idx()] = bishop_attacks | rook_attacks;
-                st.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
-                return;
-            }
-        }
-        st.blockers_for_king = [Bitboard::EMPTY; COLOR_NB];
-        st.pinners = [Bitboard::EMPTY; COLOR_NB];
-        st.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
+    /// Whether either side could give check at all: both kings are on the
+    /// board, and not adjacent.
+    #[inline(always)]
+    pub(super) fn atomic_has_checks(&self) -> bool {
+        self.has_king(WHITE)
+            && self.has_king(BLACK)
+            && !adjacent(self.king_square(WHITE), self.king_square(BLACK))
     }
 
     /// Tests whether a pseudo-legal move of the side to move, which has a
@@ -308,11 +289,8 @@ impl<V: Variant> Position<V> {
         let ksq = self.king_square(us);
         let their_ksq = self.king_square(them);
         let in_check = self.in_check();
-        let blockers = if adjacent(ksq, their_ksq) {
-            Bitboard::EMPTY
-        } else {
-            self.blockers_for_king(us)
-        };
+        self.ensure_check_info();
+        let blockers = self.blockers_for_king(us);
 
         if !in_check {
             // Any unpinned pawn, or a pawn pinned along the king's file, can
@@ -1039,18 +1017,18 @@ impl Position<Atomic> {
         prefetcher.prefetch(st, pc, to);
 
         st.key = k;
+        dirties.key = k;
         st.checkers_bb = if gives_check {
             self.atomic_checkers_of(them)
         } else {
             Bitboard::EMPTY
         };
 
-        self.set_extra_bitboards(st);
+        st.clear_extra_bitboards();
+        st.mv = m;
 
-        st.piece_placement = pack_pieces(&self.board);
-
-        // SAFETY: this is the pending state and the window grew by at most one ply.
-        unsafe { self.push_next_state(st) };
+        // SAFETY: the state is complete, and the window grew by at most one ply.
+        unsafe { self.push_next_state() };
 
         debug_assert_eq!(self.check(), Ok(()));
     }
@@ -1382,7 +1360,7 @@ impl Position<Atomic> {
     /// and queen promotions) and QUIETS (the other moves), in check or not,
     /// EVASIONS in check, or ALL; none once a king has exploded. Kings never
     /// capture.
-    pub(crate) fn atomic_generate<const T: GenType>(&self, moves: &mut Moves) {
+    pub(crate) fn atomic_generate<const T: GenType>(&self, moves: &mut impl MoveSink) {
         if !self.has_king(WHITE) || !self.has_king(BLACK) {
             return;
         }
@@ -1401,7 +1379,7 @@ impl Position<Atomic> {
     }
 
     #[inline(always)]
-    fn atomic_generate_all<const T: GenType>(&self, moves: &mut Moves) {
+    fn atomic_generate_all<const T: GenType>(&self, moves: &mut impl MoveSink) {
         debug_assert!(T != ALL);
 
         let us = self.side_to_move;
@@ -1457,11 +1435,7 @@ impl Position<Atomic> {
         // attacks, or next to the other king, where it is immune.
         if T != CAPTURES {
             let safe = !self.threats_by(ALL_PIECES) | self.threats_by(KING);
-            splat_moves(
-                moves,
-                ksq,
-                pseudo_attacks(KING, ksq) & !self.pieces() & safe,
-            );
+            moves.push_all(KING, ksq, pseudo_attacks(KING, ksq) & !self.pieces() & safe);
         }
 
         if T == QUIETS && !g.in_check && self.can_castle(castling_rights_of(us, ANY_CASTLING)) {
@@ -1472,7 +1446,7 @@ impl Position<Atomic> {
                 if self.can_castle(cr) && !self.castling_impeded(cr) {
                     let rfrom = self.castling_rook_square(cr);
                     if self.atomic_castling_is_legal(&g, rfrom) {
-                        moves.push(Move::make(CASTLING, ksq, rfrom, KNIGHT));
+                        moves.push(KING, Move::make(CASTLING, ksq, rfrom, KNIGHT));
                     }
                 }
             }
@@ -1541,7 +1515,11 @@ impl Position<Atomic> {
 
     /// The pawn moves of the side `US` (0 for White, 1 for Black).
     #[inline(always)]
-    fn atomic_pawn_moves<const US: u8, const T: GenType>(&self, g: &Generation, moves: &mut Moves) {
+    fn atomic_pawn_moves<const US: u8, const T: GenType>(
+        &self,
+        g: &Generation,
+        moves: &mut impl MoveSink,
+    ) {
         let us = Color(US);
         let them = !us;
         let t_rank7_bb = if US == WHITE.0 { RANK_7_BB } else { RANK_2_BB };
@@ -1569,8 +1547,8 @@ impl Position<Atomic> {
             let b1 = shift(pawns_not_on_7 & pushable, up) & empty_squares;
             let b2 = shift(b1 & t_rank3_bb, up) & empty_squares;
 
-            splat_pawn_moves::<Atomic>(moves, b1 & g.quiet_targets, up);
-            splat_pawn_moves::<Atomic>(moves, b2 & g.quiet_targets, up + up);
+            moves.push_pawns::<Atomic>(b1 & g.quiet_targets, up);
+            moves.push_pawns::<Atomic>(b2 & g.quiet_targets, up + up);
         }
 
         // Promotions and underpromotions
@@ -1599,11 +1577,11 @@ impl Position<Atomic> {
                         && (shift(caps, -d) & g.danger).is_empty()
                         && (caps & g.danger_zone).is_empty())
                 {
-                    splat_pawn_moves::<Atomic>(moves, caps, d);
+                    moves.push_pawns::<Atomic>(caps, d);
                 } else {
                     for to in caps {
                         if self.atomic_capture_is_legal(g, to - d, to, to) {
-                            moves.push(Move::new(to - d, to));
+                            moves.push(PAWN, Move::new(to - d, to));
                         }
                     }
                 }
@@ -1616,7 +1594,7 @@ impl Position<Atomic> {
                 for from in pawns_not_on_7 & pawn_attacks(them, ep) {
                     let m = Move::make(EN_PASSANT, from, ep, KNIGHT);
                     if self.atomic_is_legal(m) {
-                        moves.push(m);
+                        moves.push(PAWN, m);
                     }
                 }
             }
@@ -1628,7 +1606,7 @@ impl Position<Atomic> {
     fn atomic_piece_moves<const PT: u8, const T: GenType>(
         &self,
         g: &Generation,
-        moves: &mut Moves,
+        moves: &mut impl MoveSink,
     ) {
         let pt = PieceType(PT);
         let us = self.side_to_move;
@@ -1654,12 +1632,12 @@ impl Position<Atomic> {
                     || (!g.in_check && !g.danger.has(from) && (caps & g.danger_zone).is_empty())
                 {
                     if caps.any() {
-                        splat_moves(moves, from, caps);
+                        moves.push_all(pt, from, caps);
                     }
                 } else {
                     for to in caps {
                         if self.atomic_capture_is_legal(g, from, to, to) {
-                            moves.push(Move::new(from, to));
+                            moves.push(pt, Move::new(from, to));
                         }
                     }
                 }
@@ -1670,7 +1648,7 @@ impl Position<Atomic> {
                 if g.pinned.has(from) {
                     b &= line_bb(g.ksq, from);
                 }
-                splat_moves(moves, from, b);
+                moves.push_all(pt, from, b);
             }
         }
     }
@@ -1681,20 +1659,20 @@ impl Position<Atomic> {
 /// QUIETS underpromotions without capture, and the others all.
 #[inline(always)]
 fn make_promotions<const T: GenType, const ENEMY: bool>(
-    moves: &mut Moves,
+    moves: &mut impl MoveSink,
     from: Square,
     to: Square,
 ) {
     let all = T == EVASIONS || T == ALL;
 
     if T == CAPTURES || all {
-        moves.push(Move::make(PROMOTION, from, to, QUEEN));
+        moves.push(PAWN, Move::make(PROMOTION, from, to, QUEEN));
     }
 
     if (T == CAPTURES && ENEMY) || (T == QUIETS && !ENEMY) || all {
-        moves.push(Move::make(PROMOTION, from, to, ROOK));
-        moves.push(Move::make(PROMOTION, from, to, BISHOP));
-        moves.push(Move::make(PROMOTION, from, to, KNIGHT));
+        moves.push(PAWN, Move::make(PROMOTION, from, to, ROOK));
+        moves.push(PAWN, Move::make(PROMOTION, from, to, BISHOP));
+        moves.push(PAWN, Move::make(PROMOTION, from, to, KNIGHT));
     }
 }
 
@@ -1712,7 +1690,7 @@ mod tests {
         let pos = Position::<Atomic>::from_fen("7k/8/8/3pn3/8/8/8/K2R4 w - - 0 1", false).unwrap();
         let shared = SharedHistories::new(1);
         let h = WorkerHistories::new();
-        let mut mp = MovePicker::new(&pos, Move::none(), DEPTH_QS, [shared.continuation(0); 6], 0);
+        let mut mp = MovePicker::new(&pos, Move::none(), DEPTH_QS, [0; 6], 0);
         let cached = || pos.st().threats[ALL_PIECES.idx()].get();
         assert!(cached().is_empty());
         assert_eq!(

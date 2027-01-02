@@ -18,7 +18,10 @@ use std::mem::MaybeUninit;
 
 use super::accumulator::{AccumulatorCaches, AccumulatorStack, MoveRecord};
 use super::architecture::{L1, PairFeatureSet, PsqFeatureSet, ThreatFeatureSet};
-use super::common::{Aligned, FT_MAX_VAL, Reader, write_i8s, write_i16s};
+use super::common::{
+    Aligned, FT_MAX_VAL, Reader, RowLists, WEIGHT_OFFSET, write_i16s, write_weights,
+};
+use super::features::{full_threats, pp_3wide};
 use super::nnz_helper::NnzInfo;
 #[cfg(vector)]
 use super::simd::*;
@@ -34,8 +37,17 @@ pub const PSQ_BLOCK_DIMENSIONS: usize = PsqFeatureSet::BLOCK_DIMENSIONS;
 pub const THREAT_AND_PP_DIMENSIONS: usize = THREAT_INPUT_DIMENSIONS + PAIR_INPUT_DIMENSIONS;
 pub const INPUT_DIMENSIONS: usize = PSQ_DIMENSIONS + THREAT_AND_PP_DIMENSIONS;
 pub const OUTPUT_DIMENSIONS: usize = HALF_DIMENSIONS;
-const THREAT_WEIGHT_SIZE: usize = THREAT_INPUT_DIMENSIONS * HALF_DIMENSIONS;
-const THREAT_AND_PP_WEIGHT_SIZE: usize = THREAT_AND_PP_DIMENSIONS * HALF_DIMENSIONS;
+
+/// Features of the file that no position has: those of the threats between
+/// two pieces of the same type that another feature stands for, and those of
+/// pawns on files that are not adjacent.
+const UNUSED_FEATURES: usize = 9_520;
+
+/// Rows of the weights of threats and pawn pairs in memory: those that
+/// FullThreats and PP_3Wide number, then the unused features', which only
+/// the file needs.
+pub const THREAT_AND_PP_ROWS: usize =
+    THREAT_INPUT_DIMENSIONS + PairFeatureSet::ROW_COUNT as usize + UNUSED_FEATURES;
 
 /// The order by which the eight 8-value blocks of 64 values are permuted, so
 /// that packus on adjacent vectors of 16-bit integers loaded from them gives
@@ -89,25 +101,55 @@ pub(super) fn permute<T: Copy, const N: usize>(data: &mut [T], order: &[usize; N
 // Paired widening unpacks the file's i8 rows into exactly the order
 // needed by packus. All other targets have an identity packing order.
 // Only i16 biases need reordering when loading or writing a network.
-#[cfg(test)]
-pub(super) fn in_accumulation_order(row: &[i8]) -> Vec<i8> {
-    let mut weights = row.to_vec();
-    permute(&mut weights, &PACKUS_EPI16_ORDER);
-    weights
-}
 
-/// Input feature converter
+/// Rows of weights in blocks of four, each on a page of its own, for
+/// `RowLists::turn`.
+#[repr(C, align(4096))]
+struct ThreatAndPpWeights([[i8; HALF_DIMENSIONS]; THREAT_AND_PP_ROWS]);
+
+const _: () = assert!(align_of::<ThreatAndPpWeights>() == 4 * RowLists::ROW_SIZE);
+
+/// Input feature converter. The weights are stored with WEIGHT_OFFSET.
 pub struct FeatureTransformer {
     pub biases: Aligned<[i16; HALF_DIMENSIONS]>,
-    pub weights: Aligned<[i8; HALF_DIMENSIONS * PSQ_DIMENSIONS]>,
+    weights: Aligned<[i8; HALF_DIMENSIONS * PSQ_DIMENSIONS]>,
 
     /// Threats and pawn-pair features are concatenated into one array to
-    /// allow for a single index to address either. The first pawn-pair
-    /// feature is at index ThreatFeatureSet::DIMENSIONS.
-    pub threat_and_pp_weights: Aligned<[i8; THREAT_AND_PP_WEIGHT_SIZE]>,
+    /// allow for a single number to address the row of either.
+    threat_and_pp_weights: ThreatAndPpWeights,
 }
 
 const _: () = assert!(PairFeatureSet::INDEX_BASE == ThreatFeatureSet::DIMENSIONS);
+
+/// Where the rows of the file's threats and pawn pairs lie in memory. Some
+/// lie there twice.
+struct FeatureRows {
+    /// The feature of each row
+    features: Vec<u16>,
+    /// The first row of each feature
+    rows: Vec<usize>,
+}
+
+impl FeatureRows {
+    fn new() -> FeatureRows {
+        let mut features = full_threats::features_of_rows();
+        features.extend(pp_3wide::features_of_rows());
+
+        let mut used = vec![false; THREAT_AND_PP_DIMENSIONS];
+        for &feature in &features {
+            used[usize::from(feature)] = true;
+        }
+        let unused = (0..THREAT_AND_PP_DIMENSIONS).filter(|&feature| !used[feature]);
+        features.extend(unused.map(|feature| feature as u16));
+        assert_eq!(features.len(), THREAT_AND_PP_ROWS);
+
+        let mut rows = vec![0; THREAT_AND_PP_DIMENSIONS];
+        for (row, &feature) in features.iter().enumerate().rev() {
+            rows[usize::from(feature)] = row;
+        }
+        FeatureRows { features, rows }
+    }
+}
 
 pub(super) const fn combine_hash(hashes: &[u32]) -> u32 {
     let mut hash = 0u32;
@@ -130,27 +172,44 @@ impl FeatureTransformer {
         ]) ^ (OUTPUT_DIMENSIONS * 2) as u32
     }
 
-    /// The weights of the piece-square features of a block
+    /// The rows of weights of the piece-square features of a block
     #[inline(always)]
     pub fn psq_weights(&self, block: usize) -> &[i8] {
         &self.weights.0[PsqFeatureSet::block_offset(block) * HALF_DIMENSIONS..]
             [..PSQ_BLOCK_DIMENSIONS * HALF_DIMENSIONS]
     }
 
+    /// The rows of weights of the threats and pawn pairs
+    #[inline(always)]
+    pub fn threat_and_pp_weights(&self) -> &[i8] {
+        self.threat_and_pp_weights.0.as_flattened()
+    }
+
+    /// Makes all weights zero, which zeroed memory does not on every target.
+    pub fn clear_weights(&mut self) {
+        self.weights.0.fill(WEIGHT_OFFSET);
+        let rows = self.threat_and_pp_weights.0.as_flattened_mut();
+        rows.fill(WEIGHT_OFFSET);
+    }
+
     /// Read network parameters
     pub fn read_parameters(&mut self, reader: &mut Reader) -> bool {
         reader.read_i16s(&mut self.biases.0);
-
-        let (threat_weights, pair_weights) = self
-            .threat_and_pp_weights
-            .0
-            .split_at_mut(THREAT_WEIGHT_SIZE);
-        reader.read_i8s(threat_weights);
-        reader.read_i8s(pair_weights);
-
-        reader.read_i8s(&mut self.weights.0);
-
         permute(&mut self.biases.0, &PACKUS_EPI16_ORDER);
+
+        let FeatureRows { features, rows } = FeatureRows::new();
+        let weights = &mut self.threat_and_pp_weights.0;
+        for &row in &rows {
+            reader.read_weights(&mut weights[row]);
+        }
+        for (row, &feature) in features.iter().enumerate() {
+            let first = rows[usize::from(feature)];
+            if row != first {
+                weights[row] = weights[first];
+            }
+        }
+
+        reader.read_weights(&mut self.weights.0);
 
         reader.good()
     }
@@ -161,8 +220,10 @@ impl FeatureTransformer {
         permute(&mut biases, &INVERSE_PACKUS_EPI16_ORDER);
         write_i16s(out, &biases);
 
-        write_i8s(out, &self.threat_and_pp_weights.0);
-        write_i8s(out, &self.weights.0);
+        for row in FeatureRows::new().rows {
+            write_weights(out, &self.threat_and_pp_weights.0[row]);
+        }
+        write_weights(out, &self.weights.0);
     }
 
     /// Convert input features: writes `output` and returns it.
@@ -410,6 +471,65 @@ impl FeatureTransformer {
     }
 }
 
+/// The parameters of a feature transformer as they lie in a file, for tests
+/// to sum up accumulations from.
+#[cfg(test)]
+pub(super) struct FileParameters(Vec<u8>);
+
+#[cfg(test)]
+impl FileParameters {
+    /// Random ones over their whole range, so that a feature missed or
+    /// counted twice shows in the accumulations.
+    pub fn random(rng: &mut crate::misc::Prng) -> FileParameters {
+        const SIZE: usize = (2 + INPUT_DIMENSIONS) * HALF_DIMENSIONS;
+        let words = std::iter::repeat_with(|| rng.rand64().to_le_bytes());
+        FileParameters(words.take(SIZE / 8).flatten().collect())
+    }
+
+    /// Random ones as small as those of real networks, which get varied
+    /// values out of the layers.
+    pub fn small(rng: &mut crate::misc::Prng) -> FileParameters {
+        let mut parameters = FileParameters::random(rng);
+        let (biases, weights) = parameters.0.split_at_mut(2 * HALF_DIMENSIONS);
+        for bias in biases.as_chunks_mut::<2>().0 {
+            *bias = (i16::from_le_bytes(*bias) % 128 + 64).to_le_bytes();
+        }
+        for weight in weights {
+            *weight = (*weight as i8 % 13) as u8;
+        }
+        parameters
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn load(&self, feature_transformer: &mut FeatureTransformer) {
+        let mut reader = Reader::new(&self.0);
+        assert!(feature_transformer.read_parameters(&mut reader) && reader.at_end());
+    }
+
+    /// The accumulation of the piece-square features `psq` and the threats
+    /// and pawn pairs `threat_and_pp`, by their indices in the file
+    pub fn sum(&self, psq: &[usize], threat_and_pp: &[u16]) -> [i16; HALF_DIMENSIONS] {
+        let (biases, weights) = self.0.split_at(2 * HALF_DIMENSIONS);
+        let biases = biases.as_chunks::<2>().0;
+        let mut sum = std::array::from_fn(|i| i16::from_le_bytes(biases[i]));
+        let features = threat_and_pp
+            .iter()
+            .map(|&index| usize::from(index))
+            .chain(psq.iter().map(|index| THREAT_AND_PP_DIMENSIONS + index));
+        for feature in features {
+            let row = &weights[feature * HALF_DIMENSIONS..][..HALF_DIMENSIONS];
+            for (value, &weight) in sum.iter_mut().zip(row) {
+                *value = value.wrapping_add(i16::from(weight as i8));
+            }
+        }
+        permute(&mut sum, &PACKUS_EPI16_ORDER);
+        sum
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,12 +554,46 @@ mod tests {
             let hi = lanes.flat_map(|lane| &lane[8..]);
             lo.chain(hi).copied().collect()
         };
-        let original: Vec<i8> = (0..=127).collect();
-        let widened: Vec<i8> = original
-            .chunks(size_of::<VecT>())
-            .flat_map(unpacked)
-            .collect();
-        assert_eq!(widened, in_accumulation_order(&original));
+        let mut row: Vec<i8> = (0..=127).collect();
+        let widened: Vec<i8> = row.chunks(size_of::<VecT>()).flat_map(unpacked).collect();
+        permute(&mut row, &PACKUS_EPI16_ORDER);
+        assert_eq!(widened, row);
+    }
+
+    /// Every feature of the file has a row in memory, those of a block of
+    /// four on one page, and only the unused ones behind the numbered rows.
+    #[test]
+    fn features_have_their_rows() {
+        let FeatureRows { features, rows } = FeatureRows::new();
+        for (feature, &row) in rows.iter().enumerate() {
+            assert_eq!(usize::from(features[row]), feature);
+        }
+        let numbered = THREAT_AND_PP_ROWS - UNUSED_FEATURES;
+        assert!(numbered.is_multiple_of(4));
+        assert_eq!(
+            rows.iter().filter(|&&row| row >= numbered).count(),
+            UNUSED_FEATURES
+        );
+    }
+
+    /// Reading and writing undo each other, for the weights of every row
+    /// and for a network of zeros.
+    #[test]
+    fn parameters_are_written_back_as_read() {
+        use crate::memory::LargePageBox;
+
+        // SAFETY: the parameters are integers.
+        let mut ft = unsafe { LargePageBox::<FeatureTransformer>::zeroed() };
+        ft.clear_weights();
+        let mut written = Vec::new();
+        ft.write_parameters(&mut written);
+        assert!(written.iter().all(|&byte| byte == 0));
+
+        let file = FileParameters::random(&mut crate::misc::Prng::new(20261229));
+        file.load(&mut ft);
+        let mut written = Vec::new();
+        ft.write_parameters(&mut written);
+        assert!(written == file.0);
     }
 
     #[test]

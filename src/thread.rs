@@ -268,7 +268,7 @@ impl<V: Variant> ThreadPool<V> {
         manager.best_previous_average_score = VALUE_INFINITE;
         manager.previous_time_reduction = 0.85;
 
-        manager.best_previous_score = VALUE_INFINITE;
+        manager.iter_value = [VALUE_ZERO; 4];
         manager.original_time_adjust = -1.0;
         manager.tm.clear();
     }

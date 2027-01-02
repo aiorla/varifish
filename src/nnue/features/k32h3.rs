@@ -11,8 +11,9 @@
 
 #[cfg(use_avx512icl)]
 use crate::bitboard::{Bitboard, compress_squares};
+#[cfg(use_avx512icl)]
 use crate::misc::ValueList;
-use crate::nnue::common::ORIENT_TBL;
+use crate::nnue::common::{ORIENT_TBL, RowLists};
 use crate::position::Position;
 use crate::types::*;
 use crate::variant::Variant;
@@ -61,7 +62,9 @@ const KING_BUCKETS: [u16; SQUARE_NB] = [
 pub struct K32H3;
 
 /// Maximum number of simultaneously active features.
+#[cfg(use_avx512icl)]
 pub const MAX_ACTIVE_DIMENSIONS: usize = 32;
+#[cfg(use_avx512icl)]
 pub type IndexList = ValueList<u16, MAX_ACTIVE_DIMENSIONS>;
 
 /// The piece-square block of each perspective.
@@ -184,28 +187,49 @@ pub fn write_indices(
     }
 }
 
-/// Get a list of indices for recently changed features
+/// Lists the row of a piece, of those of its block at `weights`.
 #[inline(always)]
-pub fn append_changed_indices<V: Variant>(
+pub fn list_row(
+    perspective: Color,
+    ksq: Square,
+    (s, pc): (Square, Piece),
+    weights: *const i8,
+    lists: &mut RowLists,
+    add: bool,
+) {
+    let index = make_index(perspective, s, pc, ksq);
+    let row = RowLists::fetched_row(weights, usize::from(index));
+    lists.push(row, add, true);
+}
+
+/// Lists the rows of recently changed features, of those of their block at
+/// `weights`: the other way round if the move is taken back.
+#[inline(always)]
+pub fn list_changed_rows<V: Variant>(
     perspective: Color,
     ksq: Square,
     diff: &DirtyPiece,
-    removed: &mut IndexList,
-    added: &mut IndexList,
+    weights: *const i8,
+    lists: &mut RowLists,
+    take_back: bool,
 ) {
+    let mut push = |s: Square, pc: Piece, add: bool| {
+        list_row(perspective, ksq, (s, pc), weights, lists, add != take_back);
+    };
+
     if !V::CRAZYHOUSE || diff.from != Square::NONE {
-        removed.push(make_index(perspective, diff.from, diff.pc, ksq));
+        push(diff.from, diff.pc, false);
     }
     if diff.to != Square::NONE {
-        added.push(make_index(perspective, diff.to, diff.pc, ksq));
+        push(diff.to, diff.pc, true);
     }
 
     if diff.remove_sq != Square::NONE {
-        removed.push(make_index(perspective, diff.remove_sq, diff.remove_pc, ksq));
+        push(diff.remove_sq, diff.remove_pc, false);
     }
 
     if diff.add_sq != Square::NONE {
-        added.push(make_index(perspective, diff.add_sq, diff.add_pc, ksq));
+        push(diff.add_sq, diff.add_pc, true);
     }
 }
 

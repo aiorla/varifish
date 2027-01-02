@@ -1,6 +1,10 @@
 //! The input features PP_3Wide: each pair of pawns on the same or adjacent
 //! files, by their colors and squares, the board mirrored as for
-//! FullThreats. Their indices follow the threats', in the same list.
+//! FullThreats. Their indices follow the threats', in the same list, and so
+//! do their rows of weights in memory. These are numbered in blocks of four
+//! like those of FullThreats: one block for every pair of squares, up to
+//! mirror images, of pawns of the same color, and one for pawns of different
+//! color.
 //!
 //! A translation into Rust, modified for varifish in 2026, of Stockfish's
 //! `nnue/features/pp_3wide.h` and `.cpp`: Stockfish, a UCI chess playing
@@ -8,17 +12,12 @@
 //! developers (see AUTHORS), under the GNU General Public License, version 3
 //! or later.
 
-#[cfg(use_avx512icl)]
-use std::arch::x86_64::*;
-
 use super::full_threats::{FullThreats, ThreatBoard};
 use crate::bitboard::{Bitboard, pawn_pair_bb};
-use crate::misc::ValueList;
-#[cfg(not(use_avx512icl))]
-use crate::misc::prefetch_low;
-use crate::nnue::common::ORIENT_TBL;
+use crate::nnue::common::{ORIENT_TBL, RowLists};
 use crate::position::Position;
 use crate::types::*;
+use crate::variant::Variant;
 
 pub use super::full_threats::IndexList;
 
@@ -33,6 +32,9 @@ impl Pp3Wide {
     /// Pawn pair feature indices are concatenated to threats, so this must
     /// equal FullThreats::DIMENSIONS; see the feature transformer.
     pub const INDEX_BASE: u32 = 59808;
+
+    /// Number of the rows of weights, which follow the threats' rows
+    pub const ROW_COUNT: u32 = 4 * (189 + 213);
 }
 
 const _: () = assert!(Pp3Wide::INDEX_BASE == FullThreats::DIMENSIONS);
@@ -57,22 +59,6 @@ fn pp_idx(a: u32, b: u32) -> u32 {
         .wrapping_add(Pp3Wide::INDEX_BASE)
 }
 
-/// `pp_idx` of 16 pairs of ids at once, in 16 bits.
-#[cfg(use_avx512icl)]
-#[inline(always)]
-fn pp_idx_epi16(a: __m256i, b: __m256i) -> __m256i {
-    // SAFETY: the build targets Ice Lake's AVX-512.
-    unsafe {
-        let hi = _mm256_max_epu16(a, b);
-        let lo = _mm256_min_epu16(a, b);
-        let prod = _mm256_mullo_epi16(hi, _mm256_sub_epi16(hi, _mm256_set1_epi16(1)));
-        _mm256_add_epi16(
-            _mm256_add_epi16(_mm256_srli_epi16::<1>(prod), lo),
-            _mm256_set1_epi16(Pp3Wide::INDEX_BASE as i16),
-        )
-    }
-}
-
 #[inline(always)]
 pub fn make_index(
     perspective: Color,
@@ -94,277 +80,199 @@ pub fn make_index(
     pp_idx(id_a, id_b)
 }
 
-/// Pushes a pawn pair's index, as Stockfish does, if it is below END. Only
-/// pawns on the first or last rank, which positions never hold, can give
-/// one beyond, so the bound changes no evaluation and keeps every index
-/// within the weights. Atomic's moves, whose blasts change more threats than
-/// a chess move, list the pairs they change in longer lists.
-#[inline(always)]
-fn push<const M: usize>(list: &mut ValueList<u16, M>, index: u32) {
-    list.push_back_if_lt(index as u16, END);
+/// Numbers of the rows for White if the first pawn is white, ^ 1 if it is
+/// black; 0 for what is no pair. A pair may be looked at from both of its
+/// pawns: that leads to the same row.
+struct PairRows {
+    /// [different colors][pawn][partner], the squares as the side of each
+    /// pawn sees them
+    numbers: [u16; 2 * SQUARE_NB * SQUARE_NB],
+    end: u32,
 }
 
-/// The indices, from `perspective` and, if `N` is 2, from the other color's
-/// too, of the pairs that the pawns `updated`, among the pawns `pawns_w` and
-/// `pawns_b`, make: each pawn of `updated` in turn with its partners among
-/// the others but the pawns of `updated` already taken, each pair once, its
-/// weights' rows prefetched unless `prefetch_base` is null. The pawns and
-/// their partners are enumerated once for every perspective asked for.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn append_indices_impl<const N: usize, const M: usize>(
-    perspective: Color,
-    ksq: [Square; N],
-    updated: Bitboard,
-    pawns_w: Bitboard,
-    pawns_b: Bitboard,
-    out: [&mut ValueList<u16, M>; N],
-    prefetch_base: *const i8,
-    prefetch_stride: usize,
-) {
-    const { assert!(N == 1 || N == 2) };
-
-    if updated.is_empty() {
-        return;
+impl PairRows {
+    #[inline(always)]
+    const fn index(mixed: bool, pawn: usize, partner: usize) -> usize {
+        (mixed as usize * SQUARE_NB + pawn) * SQUARE_NB + partner
     }
 
-    let orientation: [u8; N] =
-        std::array::from_fn(|i| ORIENT_TBL[ksq[i].idx()] ^ (56 * (perspective.0 ^ i as u8)));
-    #[cfg(use_avx512icl)]
-    let enemy: [Bitboard; N] = std::array::from_fn(|i| {
-        if perspective.0 ^ i as u8 == WHITE.0 {
-            pawns_b
-        } else {
-            pawns_w
+    /// Gives a pair a row of the next block, unless it has one.
+    const fn set(&mut self, mixed: bool, pawn: usize, partner: usize, row: u32) {
+        let number = &mut self.numbers[Self::index(mixed, pawn, partner)];
+        if *number == 0 {
+            *number = (self.end + (row ^ ((self.end / 2) & 2))) as u16;
         }
-    });
+    }
 
-    // Each square's pawn id, as make_pawn_id gives it on the oriented board,
-    // for a pawn of the perspective's color or of the other
-    #[cfg(use_avx512icl)]
-    let ids: [__m512i; N] = std::array::from_fn(|i| {
-        use crate::bitboard::all_squares;
-        // SAFETY: the build targets Ice Lake's AVX-512.
-        unsafe {
-            let adjusted = _mm512_sub_epi8(
-                _mm512_xor_si512(all_squares(), _mm512_set1_epi8(orientation[i] as i8)),
-                _mm512_set1_epi8(8),
+    const fn new() -> PairRows {
+        let mut rows = PairRows {
+            numbers: [0; 2 * SQUARE_NB * SQUARE_NB],
+            end: Pp3Wide::INDEX_BASE,
+        };
+
+        let mut i = 0;
+        while i < rows.numbers.len() {
+            let (mixed, a, b) = (
+                i >= SQUARE_NB * SQUARE_NB,
+                i / SQUARE_NB % SQUARE_NB,
+                i % SQUARE_NB,
             );
-            _mm512_mask_add_epi8(adjusted, enemy[i].0, adjusted, _mm512_set1_epi8(48))
+            if PairRows::is_pair(mixed, a, b) && rows.numbers[i] == 0 {
+                // The next block of four rows: the pair, seen from its other
+                // pawn, and the mirror images of both
+                rows.set(mixed, a, b, 0);
+                rows.set(mixed, b, a, mixed as u32);
+                rows.set(mixed, a ^ 7, b ^ 7, 2);
+                rows.set(mixed, b ^ 7, a ^ 7, 2 + mixed as u32);
+                rows.end += 4;
+            }
+            i += 1;
         }
-    });
 
-    // Enumerate changed pawns and their partners once for all requested
-    // perspectives.
-    let unchanged = (pawns_w | pawns_b) & !updated;
+        rows
+    }
+
+    const fn is_pair(mixed: bool, a: usize, b: usize) -> bool {
+        const fn has_pawns(s: usize) -> bool {
+            s >= Square::A2.idx() && s <= Square::H7.idx()
+        }
+        has_pawns(a) && has_pawns(b) && (a % 8).abs_diff(b % 8) <= 1 && (a != b || mixed)
+    }
+}
+
+static PAIR_ROWS: PairRows = PairRows::new();
+
+const _: () = assert!(PAIR_ROWS.end == Pp3Wide::INDEX_BASE + Pp3Wide::ROW_COUNT);
+
+/// The feature whose weights each row holds, ROW_COUNT of them
+pub fn features_of_rows() -> Vec<u16> {
+    let mut features = vec![0; Pp3Wide::ROW_COUNT as usize];
+    for (i, &number) in PAIR_ROWS.numbers.iter().enumerate() {
+        if number == 0 {
+            continue;
+        }
+        let (mixed, a, b) = (
+            i / (SQUARE_NB * SQUARE_NB),
+            i / SQUARE_NB % SQUARE_NB,
+            i % SQUARE_NB,
+        );
+        for color in [WHITE, BLACK] {
+            let paired_color = if mixed != 0 { !color } else { color };
+            for mirror in [0, 1] {
+                // The squares as the side of each pawn sees them, for White
+                // with her king on the files e to h
+                let square = |s: usize, c: Color| Square((s ^ (7 * mirror) ^ (56 * c.idx())) as u8);
+                let (from, to) = (square(a, color), square(b, paired_color));
+                let index = make_index(WHITE, color, from, to, paired_color, Square::E1);
+                let row = usize::from(number) ^ color.idx() ^ (2 * mirror);
+                features[row - Pp3Wide::INDEX_BASE as usize] = index as u16;
+            }
+        }
+    }
+    features
+}
+
+type Pawn = (Color, Square);
+
+/// Calls `found` with the two pawns of each pair that the pawns `updated`
+/// among `pawns` make with each other and with the others.
+#[inline(always)]
+pub fn for_each_pair(
+    updated: Bitboard,
+    pawns: [Bitboard; COLOR_NB],
+    mut found: impl FnMut(Pawn, Pawn),
+) {
+    let [white, black] = pawns;
+    let unchanged = (white | black) & !updated;
     let mut u = updated;
     while u.any() {
         let a = u.pop_lsb();
         let partners = pawn_pair_bb(a) & (unchanged | u);
-        if partners.is_empty() {
-            continue;
+        let color = if black.has(a) { BLACK } else { WHITE };
+        for b in black & partners {
+            found((color, a), (BLACK, b));
         }
-
-        // With Ice Lake's AVX-512, as in Stockfish's avx512icl builds, the
-        // indices of the pawn's pairs in one vector store, their weights not
-        // prefetched.
-        #[cfg(use_avx512icl)]
-        {
-            let _ = (prefetch_base, prefetch_stride);
-            let n = partners.popcount() as usize;
-            debug_assert!(n <= 16);
-            for i in 0..N {
-                let a_id =
-                    u16::from((a.0 ^ orientation[i]).wrapping_sub(8)) + 48 * enemy[i].has(a) as u16;
-                // SAFETY: the build targets Ice Lake's AVX-512, and the store
-                // writes 16 indices, the first those of the pawn's pairs: at
-                // most 15, as the other pawns are.
-                unsafe {
-                    let pids = _mm256_cvtepu8_epi16(_mm512_castsi512_si128(
-                        _mm512_maskz_compress_epi8(partners.0, ids[i]),
-                    ));
-                    let indices = pp_idx_epi16(_mm256_set1_epi16(a_id as i16), pids);
-                    // Below END, as positions hold no pawns on the first or
-                    // last rank; the bound keeps any index within the
-                    // weights, as push's does.
-                    let indices = _mm256_min_epu16(indices, _mm256_set1_epi16((END - 1) as i16));
-                    out[i].extend_by_store(16, n, |p| _mm256_storeu_si256(p.cast(), indices));
-                }
-            }
-        }
-
-        #[cfg(not(use_avx512icl))]
-        {
-            let a_color = if pawns_b.has(a) { BLACK } else { WHITE };
-            let a_id: [u32; N] = std::array::from_fn(|i| {
-                make_pawn_id(
-                    Color(a_color.0 ^ perspective.0 ^ i as u8),
-                    usize::from(a.0 ^ orientation[i]),
-                )
-            });
-
-            let mut push_pair = |to: Square, paired_color: Color| {
-                for i in 0..N {
-                    let b_id = make_pawn_id(
-                        Color(paired_color.0 ^ perspective.0 ^ i as u8),
-                        usize::from(to.0 ^ orientation[i]),
-                    );
-                    let index = pp_idx(a_id[i], b_id);
-                    if !prefetch_base.is_null() {
-                        prefetch_low(prefetch_base.wrapping_add(index as usize * prefetch_stride));
-                    }
-                    push(out[i], index);
-                }
-            };
-
-            for to in pawns_b & partners {
-                push_pair(to, BLACK);
-            }
-            for to in pawns_w & partners {
-                push_pair(to, WHITE);
-            }
+        for b in white & partners {
+            found((color, a), (WHITE, b));
         }
     }
 }
 
-/// The pairs that a change of pawns removes and adds, from each of the
-/// perspectives of `append_indices_impl`.
-#[allow(clippy::too_many_arguments)]
+/// Calls `found` with the two pawns of each pair that a change of pawns adds,
+/// and true, and then of each that it removes, and false.
 #[inline(always)]
-fn append_changed_indices_impl<const N: usize, const M: usize>(
-    perspective: Color,
-    ksq: [Square; N],
-    diff: &DirtyPawnPairs,
-    removed: [&mut ValueList<u16, M>; N],
-    added: [&mut ValueList<u16, M>; N],
-    prefetch_base: *const i8,
-    prefetch_stride: usize,
-) {
-    let [white_before, black_before] = diff.before;
-    let [white_after, black_after] = diff.after;
-
-    if white_before == white_after && black_before == black_after {
+pub fn for_each_changed_pair(diff: &DirtyPawnPairs, mut found: impl FnMut(Pawn, Pawn, bool)) {
+    let DirtyPawnPairs { before, after } = *diff;
+    if before == after {
         return;
     }
-
-    append_indices_impl(
-        perspective,
-        ksq,
-        (white_after & !white_before) | (black_after & !black_before),
-        white_after,
-        black_after,
-        added,
-        prefetch_base,
-        prefetch_stride,
-    );
-    append_indices_impl(
-        perspective,
-        ksq,
-        (white_before & !white_after) | (black_before & !black_after),
-        white_before,
-        black_before,
-        removed,
-        prefetch_base,
-        prefetch_stride,
-    );
+    let only = |here: [Bitboard; COLOR_NB], there: [Bitboard; COLOR_NB]| {
+        (here[0] & !there[0]) | (here[1] & !there[1])
+    };
+    for_each_pair(only(after, before), after, |a, b| found(a, b, true));
+    for_each_pair(only(before, after), before, |a, b| found(a, b, false));
 }
 
-pub fn append_active_indices<V: crate::variant::Variant>(
+/// The number of a pair's row
+#[inline(always)]
+fn row_number(perspective: Color, ksq: Square, a: Pawn, b: Pawn) -> usize {
+    let mirror = usize::from(ORIENT_TBL[ksq.idx()]);
+    let square = |(c, s): Pawn| s.idx() ^ mirror ^ (56 * c.idx());
+    let number = PAIR_ROWS.numbers[PairRows::index(a.0 != b.0, square(a), square(b))];
+    usize::from(number) ^ a.0.idx() ^ perspective.idx()
+}
+
+/// Lists the rows of all active features, as rows to add, as FullThreats
+/// lists its own.
+#[inline(always)]
+pub fn list_active_rows<V: Variant>(
     perspective: Color,
     pos: &Position<V>,
-    active: &mut IndexList,
-) {
-    let white = pos.pieces_cpt(WHITE, PAWN);
-    let black = pos.pieces_cpt(BLACK, PAWN);
-    append_indices_impl(
-        perspective,
-        [pos.king_square(perspective)],
-        white | black,
-        white,
-        black,
-        [active],
-        std::ptr::null(),
-        0,
-    );
-}
-
-/// The pairs of `append_active_indices` on any board, as Atomic's
-/// positions, the white pawns' pairs first, as Stockfish listed them before
-/// it enumerated every pawn in turn: the same pairs in another order. Chess
-/// keeps its own, whose machine code a generic function would change.
-pub fn append_active_indices_of<B: ThreatBoard>(
-    perspective: Color,
-    pos: &B,
-    active: &mut IndexList,
+    weights: *const i8,
+    lists: &mut RowLists,
 ) {
     let ksq = pos.king_square(perspective);
-    let white = pos.pieces_cpt(WHITE, PAWN);
-    let black = pos.pieces_cpt(BLACK, PAWN);
-
-    let mut bb = white;
-    while bb.any() {
-        let from = bb.pop_lsb();
-        let band = pawn_pair_bb(from);
-        for to in band & bb {
-            push(active, make_index(perspective, WHITE, from, to, WHITE, ksq));
-        }
-        for to in band & black {
-            push(active, make_index(perspective, WHITE, from, to, BLACK, ksq));
-        }
-    }
-
-    let mut bb = black;
-    while bb.any() {
-        let from = bb.pop_lsb();
-        let band = pawn_pair_bb(from);
-        for to in band & bb {
-            push(active, make_index(perspective, BLACK, from, to, BLACK, ksq));
-        }
-    }
+    let pawns = [WHITE, BLACK].map(|c| pos.pieces_cpt(c, PAWN));
+    for_each_pair(pawns[0] | pawns[1], pawns, |a, b| {
+        let row = RowLists::row(weights, row_number(perspective, ksq, a, b));
+        lists.push(row, true, true);
+    });
 }
 
+/// Lists the rows of recently changed features: the other way round if the
+/// move is taken back.
 #[inline(always)]
-pub fn append_changed_indices<const M: usize>(
+pub fn list_changed_rows(
     perspective: Color,
     ksq: Square,
     diff: &DirtyPawnPairs,
-    removed: &mut ValueList<u16, M>,
-    added: &mut ValueList<u16, M>,
-    prefetch_base: *const i8,
-    prefetch_stride: usize,
+    weights: *const i8,
+    lists: &mut RowLists,
+    take_back: bool,
 ) {
-    append_changed_indices_impl(
-        perspective,
-        [ksq],
-        diff,
-        [removed],
-        [added],
-        prefetch_base,
-        prefetch_stride,
-    );
+    for_each_changed_pair(diff, |a, b, add| {
+        let row = RowLists::fetched_row(weights, row_number(perspective, ksq, a, b));
+        lists.push(row, add != take_back, true);
+    });
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-pub fn append_changed_indices_both<const M: usize>(
-    white_ksq: Square,
-    black_ksq: Square,
-    diff: &DirtyPawnPairs,
-    white_removed: &mut ValueList<u16, M>,
-    white_added: &mut ValueList<u16, M>,
-    black_removed: &mut ValueList<u16, M>,
-    black_added: &mut ValueList<u16, M>,
-    prefetch_base: *const i8,
-    prefetch_stride: usize,
+/// Appends the indices of the active features of a board, as the network's
+/// file numbers them, for the trainer.
+pub fn append_active_indices<B: ThreatBoard>(
+    perspective: Color,
+    board: &B,
+    active: &mut IndexList,
 ) {
-    append_changed_indices_impl(
-        WHITE,
-        [white_ksq, black_ksq],
-        diff,
-        [white_removed, black_removed],
-        [white_added, black_added],
-        prefetch_base,
-        prefetch_stride,
+    let ksq = board.king_square(perspective);
+    let pawns = [WHITE, BLACK].map(|c| board.pieces_cpt(c, PAWN));
+    for_each_pair(
+        pawns[0] | pawns[1],
+        pawns,
+        |(color, from), (paired_color, to)| {
+            // Below END unless a pawn stands on the first or last rank
+            let index = make_index(perspective, color, from, to, paired_color, ksq);
+            active.push_back_if_lt(index as u16, END);
+        },
     );
 }
 
@@ -418,10 +326,16 @@ mod tests {
         pairs
     }
 
-    fn sorted(list: &IndexList) -> Vec<u16> {
-        let mut values = list.as_slice().to_vec();
-        values.sort_unstable();
-        values
+    /// The features of the rows listed to subtract and to add, each sorted
+    fn listed(lists: &RowLists, features: &[u16]) -> [Vec<u16>; 2] {
+        let (removed, added) = lists.listed();
+        [removed, added].map(|rows| {
+            let base = Pp3Wide::INDEX_BASE as usize;
+            let feature = |r: &*const i8| features[r.addr() / RowLists::ROW_SIZE - base];
+            let mut found: Vec<u16> = rows.iter().map(feature).collect();
+            found.sort_unstable();
+            found
+        })
     }
 
     /// Up to 8 pawns of each color, on ranks 2 to 7, on squares of their own.
@@ -438,11 +352,12 @@ mod tests {
         pawns
     }
 
-    /// The pairs a board's pawns make, and those a change of pawns removes
-    /// and adds, from either perspective or both at once, are those of
-    /// every pair of pawns, as make_index gives them.
+    /// The rows of the pairs a board's pawns make, and of those a change of
+    /// pawns removes and adds, from either perspective or turned from one to
+    /// the other, are those of every pair of pawns, as make_index gives them.
     #[test]
-    fn pairs_listed_are_those_of_the_boards() {
+    fn rows_listed_are_those_of_the_boards_pairs() {
+        let features = features_of_rows();
         let mut rng = crate::misc::Prng::new(20261107);
         for _ in 0..2000 {
             let before = random_pawns(&mut rng);
@@ -457,63 +372,51 @@ mod tests {
                 }
             }
             let ksq = [WHITE, BLACK].map(|_| Square((rng.rand64() % 64) as u8));
+            let same_half = (ksq[0].file() < FILE_E) == (ksq[1].file() < FILE_E);
             let diff = DirtyPawnPairs { before, after };
+            let weights = std::ptr::null();
 
-            let mut both = [(); 4].map(|_| IndexList::new());
-            let [white_removed, white_added, black_removed, black_added] = &mut both;
-            append_changed_indices_both(
-                ksq[0],
-                ksq[1],
-                &diff,
-                white_removed,
-                white_added,
-                black_removed,
-                black_added,
-                std::ptr::null(),
-                0,
-            );
-
-            for perspective in [WHITE, BLACK] {
-                let p = perspective.idx();
-                let (pairs_before, pairs_after) = (
-                    pairs(perspective, ksq[p], before),
-                    pairs(perspective, ksq[p], after),
-                );
+            for us in [WHITE, BLACK] {
+                let [pairs_before, pairs_after] =
+                    [before, after].map(|pawns| pairs(us, ksq[us.idx()], pawns));
 
                 let mut active = IndexList::new();
-                append_indices_impl(
-                    perspective,
-                    [ksq[p]],
-                    before[0] | before[1],
-                    before[0],
-                    before[1],
-                    [&mut active],
-                    std::ptr::null(),
-                    0,
-                );
-                assert_eq!(sorted(&active), pairs_before);
+                let all = before[0] | before[1];
+                for_each_pair(all, before, |(c1, s1), (c2, s2)| {
+                    active.push(make_index(us, c1, s1, s2, c2, ksq[us.idx()]) as u16);
+                });
+                active.as_mut_slice().sort_unstable();
+                assert_eq!(active.as_slice(), pairs_before);
 
-                let (mut removed, mut added) = (IndexList::new(), IndexList::new());
-                append_changed_indices(
-                    perspective,
-                    ksq[p],
-                    &diff,
-                    &mut removed,
-                    &mut added,
-                    std::ptr::null(),
-                    0,
-                );
                 let only = |a: &[u16], b: &[u16]| -> Vec<u16> {
                     a.iter().copied().filter(|x| !b.contains(x)).collect()
                 };
-                assert_eq!(sorted(&removed), only(&pairs_before, &pairs_after));
-                assert_eq!(sorted(&added), only(&pairs_after, &pairs_before));
+                let removed = only(&pairs_before, &pairs_after);
+                let added = only(&pairs_after, &pairs_before);
 
-                // Both perspectives at once list each one's pairs in the
-                // same order.
-                assert_eq!(both[2 * p].as_slice(), removed.as_slice());
-                assert_eq!(both[2 * p + 1].as_slice(), added.as_slice());
+                let mut lists = RowLists::new();
+                list_changed_rows(us, ksq[us.idx()], &diff, weights, &mut lists, false);
+                assert_eq!(listed(&lists, &features), [removed.clone(), added.clone()]);
+
+                let mut lists = RowLists::new();
+                list_changed_rows(us, ksq[us.idx()], &diff, weights, &mut lists, true);
+                assert_eq!(listed(&lists, &features), [added.clone(), removed.clone()]);
+
+                let mut lists = RowLists::new();
+                list_changed_rows(!us, ksq[(!us).idx()], &diff, weights, &mut lists, false);
+                lists.turn(same_half);
+                assert_eq!(listed(&lists, &features), [removed, added]);
             }
         }
+    }
+
+    #[test]
+    fn no_pair_leads_out_of_the_weights() {
+        // Any squares, though no position has pawns on the first or last rank
+        let end = (Pp3Wide::INDEX_BASE + Pp3Wide::ROW_COUNT) as usize;
+        for number in PAIR_ROWS.numbers {
+            assert!(usize::from(number) | 1 < end);
+        }
+        assert_eq!(features_of_rows().len(), Pp3Wide::ROW_COUNT as usize);
     }
 }

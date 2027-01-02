@@ -60,6 +60,8 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
         all(use_neon_dotprod, not(target_os = "macos"))
     )) {
         3 * Self::NUM_ACCUMS
+    } else if cfg!(use_avxvnni) {
+        2 * Self::NUM_ACCUMS
     } else {
         Self::NUM_ACCUMS
     };
@@ -276,6 +278,33 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
                         }
                     }
 
+                    #[cfg(use_avxvnni)]
+                    while bits != 0 {
+                        let i0 = pop_lsb(&mut bits);
+                        let (in0, col0) = (input_at(i0), col_at(i0));
+                        if bits == 0 {
+                            for l in 0..Self::NUM_ACCUMS {
+                                vec_add_dpbusd_32(
+                                    &mut acc[l],
+                                    in0,
+                                    vec_load_in(col0.add(l * IN_VEC)),
+                                );
+                            }
+                            break;
+                        }
+
+                        let i1 = pop_lsb(&mut bits);
+                        let (in1, col1) = (input_at(i1), col_at(i1));
+                        for l in 0..Self::NUM_ACCUMS {
+                            vec_add_dpbusd_32(&mut acc[l], in0, vec_load_in(col0.add(l * IN_VEC)));
+                            vec_add_dpbusd_32(
+                                &mut acc[l + Self::NUM_ACCUMS],
+                                in1,
+                                vec_load_in(col1.add(l * IN_VEC)),
+                            );
+                        }
+                    }
+
                     // Without a dot product of bytes, the first two inputs,
                     // widened and repeated across a vector, take the dot
                     // product of pairs with the first 8 weights of four
@@ -299,6 +328,7 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
 
                     #[cfg(not(any(
                         all(use_neon_dotprod, not(target_os = "macos")),
+                        use_avxvnni,
                         widening_dot
                     )))]
                     while bits != 0 {
@@ -317,6 +347,10 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
                         vec_add_32(acc[l], acc[l + Self::NUM_ACCUMS]),
                         acc[l + 2 * Self::NUM_ACCUMS],
                     );
+                }
+                #[cfg(use_avxvnni)]
+                for l in 0..Self::NUM_ACCUMS {
+                    acc[l] = vec_add_32(acc[l], acc[l + Self::NUM_ACCUMS]);
                 }
             }
 
@@ -367,6 +401,64 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
         {
             let _ = nnz_info;
             affine_transform_non_ssse3::<IN, OUT>(output, &self.weights.0, &self.biases.0, input);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::misc::Prng;
+    use crate::nnue::architecture::L2;
+
+    const WEIGHTS: usize = L2 * L1;
+
+    /// The layer's outputs against plain sums, for inputs from none to all
+    /// of them non-zero, from small ones to the largest, with weights over
+    /// their whole range and at its ends.
+    #[test]
+    fn sparse_affine_matches_plain_sums() {
+        let mut rng = Prng::new(20261230);
+        for extreme in [false, true] {
+            let mut file: Vec<u8> = (0..L2 * 4).map(|_| rng.rand64() as u8).collect();
+            file.extend((0..WEIGHTS).map(|i| match (extreme, i / L1 % 3) {
+                (false, _) => rng.rand64() as u8,
+                // Rows of one end each, and of either at random
+                (true, 0) => i8::MIN as u8,
+                (true, 1) => i8::MAX as u8,
+                (true, _) => [i8::MIN, i8::MAX][rng.rand64() as usize % 2] as u8,
+            }));
+            // SAFETY: the layer is arrays of integers, valid as zeros.
+            let mut layer = unsafe {
+                Box::<AffineTransformSparseInput<L1, L2, WEIGHTS>>::new_zeroed().assume_init()
+            };
+            assert!(layer.read_parameters(&mut Reader::new(&file)));
+            let (biases, weights) = file.split_at(L2 * 4);
+
+            for density in [0, 1, 5, 30, 60, 99, 100] {
+                for largest in [1, 63, 64, 127] {
+                    let input = Aligned::<[u8; L1]>(std::array::from_fn(|_| {
+                        let x = rng.rand64();
+                        let nonzero = x % 100 < density;
+                        // The largest input half of the time
+                        let value = if x >> 63 == 0 {
+                            largest
+                        } else {
+                            1 + (x >> 32) % largest
+                        };
+                        if nonzero { value as u8 } else { 0 }
+                    }));
+                    let mut output = Aligned([0; L2]);
+                    layer.propagate(&input.0, &mut output.0, &NnzInfo::of(&input.0));
+                    for (o, row) in weights.as_chunks::<L1>().0.iter().enumerate() {
+                        let bias = i32::from_le_bytes(biases[o * 4..o * 4 + 4].try_into().unwrap());
+                        let sum = input.0.iter().zip(row).fold(bias, |sum, (&x, &w)| {
+                            sum.wrapping_add(i32::from(x) * i32::from(w as i8))
+                        });
+                        assert_eq!(output.0[o], sum, "output {o}, {density}%, up to {largest}");
+                    }
+                }
+            }
         }
     }
 }

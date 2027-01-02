@@ -62,7 +62,9 @@ impl ThreeCheckNetwork {
     /// A network whose parameters are all zero.
     pub fn zeroed() -> LargePageBox<ThreeCheckNetwork> {
         // SAFETY: all parameters are integers.
-        unsafe { LargePageBox::zeroed() }
+        let mut network = unsafe { LargePageBox::<ThreeCheckNetwork>::zeroed() };
+        network.feature_transformer.clear_weights();
+        network
     }
 
     /// A zeroed network storing `stored` layer stacks (1..=144), the others
@@ -81,7 +83,8 @@ impl ThreeCheckNetwork {
 
     /// Reads a Three-check SFNNv20 network file and its description.
     pub fn read(bytes: &[u8]) -> Option<(LargePageBox<ThreeCheckNetwork>, Vec<u8>)> {
-        let mut network = Self::zeroed();
+        // SAFETY: all parameters are integers, read below.
+        let mut network = unsafe { LargePageBox::<Self>::zeroed() };
         let net = &mut *network;
         let description = read_extra_bias_body(
             bytes,
@@ -235,6 +238,7 @@ impl crate::nnue::Caches<ThreeCheckNetwork> for AccumulatorCaches {
 mod tests {
     use super::*;
     use crate::nnue::common::Reader;
+    use crate::nnue::feature_transformer::FileParameters;
     use crate::nnue::network::Network as ChessNetwork;
     use crate::position::START_FEN;
 
@@ -292,21 +296,7 @@ mod tests {
         // (incremental accumulator updates, transform_with_bias, and FC
         // propagation) produces genuinely non-zero, check-sensitive outputs.
         let mut net = ThreeCheckNetwork::zeroed_with_stacks(1);
-        for (i, b) in net.feature_transformer.biases.0.iter_mut().enumerate() {
-            *b = ((i as i16 * 11 + 3) % 25) - 12;
-        }
-        for (i, w) in net.feature_transformer.weights.0.iter_mut().enumerate() {
-            *w = ((i * 7 + 1) % 7) as i8 - 3;
-        }
-        for (i, w) in net
-            .feature_transformer
-            .threat_and_pp_weights
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            *w = ((i * 5 + 2) % 5) as i8 - 2;
-        }
+        FileParameters::small(&mut Prng::new(20261230)).load(&mut net.feature_transformer);
         for (idx, bias) in net.check_biases.iter_mut().enumerate() {
             bias.0.fill((idx as i16 + 1) * 32);
         }

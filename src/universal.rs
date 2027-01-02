@@ -45,6 +45,11 @@ const BUILDS: &[Build] = &[
         main: x86_64_bmi2::main,
     },
     Build {
+        name: "x86-64-avxvnni",
+        features: env!("VARIFISH_FEATURES_x86_64_avxvnni"),
+        main: x86_64_avxvnni::main,
+    },
+    Build {
         name: "x86-64-avx512",
         features: env!("VARIFISH_FEATURES_x86_64_avx512"),
         main: x86_64_avx512::main,
@@ -97,6 +102,7 @@ fn detected(feature: &str) -> Option<bool> {
         "avx512vl" => has!("avx512vl"),
         "avx512vnni" => has!("avx512vnni"),
         "avx512vpopcntdq" => has!("avx512vpopcntdq"),
+        "avxvnni" => has!("avxvnni"),
         "bmi1" => has!("bmi1"),
         "bmi2" => has!("bmi2"),
         "cmpxchg16b" => has!("cmpxchg16b"),
@@ -165,22 +171,20 @@ fn has_slow_bmi2() -> bool {
     amd && (family == 21 || family == 23)
 }
 
-/// The fastest build the processor runs: the last of `BUILDS` that it
-/// runs, of those before the first it doesn't, as each has the instructions
-/// of the ones before it.
+/// The fastest build the processor runs: the last of `BUILDS` that it runs,
+/// but the one that uses pext where that is slow. A processor may lack the
+/// instructions of a build and still run a later one, as those with AVX-512
+/// before Sapphire Rapids and Zen 5 lack AVX-VNNI.
 fn choose() -> &'static Build {
-    let mut chosen = &BUILDS[0];
-    for build in &BUILDS[1..] {
-        if !runs(build) {
-            break;
-        }
+    let fast = |build: &Build| {
         #[cfg(target_arch = "x86_64")]
         if build.name == "x86-64-bmi2" && has_slow_bmi2() {
-            break;
+            return false;
         }
-        chosen = build;
-    }
-    chosen
+        runs(build)
+    };
+    let fastest = BUILDS.iter().rev().find(|build| fast(build));
+    fastest.unwrap_or(&BUILDS[0])
 }
 
 fn main() {

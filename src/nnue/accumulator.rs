@@ -13,8 +13,8 @@
 //! developers (see AUTHORS), under the GNU General Public License, version 3
 //! or later.
 
-// The tile functions are unsafe for their pointers; the operations they
-// call are unsafe only on some platforms.
+// The functions on accumulations are unsafe for their pointers; the
+// operations they call are unsafe only on some platforms.
 #![allow(unused_unsafe)]
 
 #[cfg(use_neon)]
@@ -23,31 +23,33 @@ use std::arch::aarch64::*;
 use std::arch::x86_64::*;
 
 use super::architecture::L1;
-use super::feature_transformer::{
-    FeatureTransformer, OUTPUT_DIMENSIONS, PSQ_BLOCK_DIMENSIONS, THREAT_AND_PP_DIMENSIONS,
-};
+#[cfg(use_paired_widening_add)]
+use super::common::{Aligned, WEIGHT_OFFSET};
+use super::common::{ORIENT_TBL, RowLists};
+use super::feature_transformer::{FeatureTransformer, OUTPUT_DIMENSIONS};
 use super::features::k32h3::{self, K32H3};
 use super::features::{full_threats, pp_3wide};
 use super::network::Network;
+#[cfg(not(use_neon))]
+use super::simd::vec_add_16;
 #[cfg(not(any(use_neon, use_sse2)))]
 use super::simd::vec_load_convert_8_16;
-use super::simd::{
-    LANES, NUM_REGS, TILE_HEIGHT, VecT, vec_add_16, vec_load, vec_store, vec_sub_16,
-};
+#[cfg(not(any(use_neon, use_paired_widening_add)))]
+use super::simd::vec_sub_16;
+#[cfg(all(use_sse2, not(use_paired_widening_add)))]
+use super::simd::vec_zero;
+use super::simd::{LANES, NUM_REGS, TILE_HEIGHT, VecT, vec_load, vec_store};
 #[cfg(use_paired_widening_add)]
-use super::simd::{vec_maddubs_16, vec_set_8, vec_set_16, vec_srai_16, vec_xor};
+use super::simd::{vec_broadcast_32, vec_maddubs_16, vec_set_16};
 #[cfg(use_sse2)]
-use super::simd::{vec_unpackhi_8, vec_unpacklo_8, vec_zero};
+use super::simd::{vec_unpackhi_8, vec_unpacklo_8};
 use crate::bitboard::{Bitboard, square_bb};
 use crate::memory::LargePageBox;
+use crate::misc::prefetch;
 use crate::position::Position;
 use crate::types::*;
 
-pub(super) type PsqIndexList = k32h3::IndexList;
-/// Threat and pawn pair indices, which share the threat weights' rows.
-pub(super) type ThreatIndexList = full_threats::IndexList;
-
-pub(super) const DIMENSIONS: usize = OUTPUT_DIMENSIONS;
+const DIMENSIONS: usize = OUTPUT_DIMENSIONS;
 
 /// What a state of the stack records of the move to its position, which
 /// the move fills in through the dirties that `push` returns: chess's moves
@@ -55,12 +57,12 @@ pub(super) const DIMENSIONS: usize = OUTPUT_DIMENSIONS;
 pub trait MoveRecord: Send + 'static {
     /// What the move fills in
     type Dirties;
-    /// The threat and pawn-pair features a move removes or adds, as many as
-    /// one move changes
-    type ChangedThreats: ChangedThreats;
 
     /// The record of the root, which no move reached.
     fn reset(&mut self);
+
+    /// The key of the position the move led to, or the root's `ROOT_KEY`.
+    fn key(&self) -> Key;
 
     /// Readies the record for a move from `pos`.
     fn push<V: crate::variant::Variant>(&mut self, pos: &Position<V>) -> &mut Self::Dirties;
@@ -79,72 +81,45 @@ pub trait MoveRecord: Send + 'static {
     fn requires_refresh(&self, perspective: Color, block_before: usize, block_after: usize)
     -> bool;
 
-    /// The piece-square features the move removes and adds, for a
-    /// perspective whose king is on `ksq`.
-    fn append_changed_psq_indices<V: crate::variant::Variant>(
+    /// Lists the rows of the piece-square features that the move removes
+    /// and adds, for a perspective whose king is on `ksq`, of those of a
+    /// block at `weights`: the other way round if it is taken back.
+    fn list_changed_psq_rows<V: crate::variant::Variant>(
         &self,
         perspective: Color,
         ksq: Square,
-        removed: &mut PsqIndexList,
-        added: &mut PsqIndexList,
+        weights: *const i8,
+        lists: &mut RowLists,
+        take_back: bool,
     );
 
-    /// The threat and pawn-pair features the move removes and adds, for a
-    /// perspective whose king is on `ksq`, their rows of `prefetch_stride`
-    /// weights from `prefetch_base` prefetched.
-    #[allow(clippy::too_many_arguments)]
-    fn append_changed_threat_indices(
+    /// The same for its threats and pawn pairs, of the rows at `weights`.
+    fn list_changed_threat_rows(
         &self,
         perspective: Color,
         ksq: Square,
-        removed: &mut Self::ChangedThreats,
-        added: &mut Self::ChangedThreats,
-        prefetch_base: *const i8,
-        prefetch_stride: usize,
+        weights: *const i8,
+        lists: &mut RowLists,
+        take_back: bool,
     );
-
-    /// `append_changed_threat_indices` for both perspectives at once.
-    #[allow(clippy::too_many_arguments)]
-    fn append_changed_threat_indices_both(
-        &self,
-        white_ksq: Square,
-        black_ksq: Square,
-        removed: &mut [Self::ChangedThreats; COLOR_NB],
-        added: &mut [Self::ChangedThreats; COLOR_NB],
-        prefetch_base: *const i8,
-        prefetch_stride: usize,
-    );
-}
-
-/// A list of the threat and pawn-pair features a move changes.
-pub trait ChangedThreats: Copy {
-    fn new() -> Self;
-    fn as_slice(&self) -> &[u16];
-}
-
-impl<const N: usize> ChangedThreats for crate::misc::ValueList<u16, N> {
-    #[inline(always)]
-    fn new() -> Self {
-        crate::misc::ValueList::new()
-    }
-
-    #[inline(always)]
-    fn as_slice(&self) -> &[u16] {
-        crate::misc::ValueList::as_slice(self)
-    }
 }
 
 /// Chess's moves, Three-check's and Crazyhouse's record the threats and
 /// pawn pairs they change.
 impl MoveRecord for Dirties {
     type Dirties = Dirties;
-    type ChangedThreats = ThreatIndexList;
 
     #[inline(always)]
     fn reset(&mut self) {
+        self.key = ROOT_KEY;
         self.dirty_piece = DirtyPiece::default();
         self.dirty_threats.clear();
         self.dirty_pawn_pairs = DirtyPawnPairs::default();
+    }
+
+    #[inline(always)]
+    fn key(&self) -> Key {
+        self.key
     }
 
     #[inline(always)]
@@ -192,95 +167,66 @@ impl MoveRecord for Dirties {
     }
 
     #[inline(always)]
-    fn append_changed_psq_indices<V: crate::variant::Variant>(
+    fn list_changed_psq_rows<V: crate::variant::Variant>(
         &self,
         perspective: Color,
         ksq: Square,
-        removed: &mut PsqIndexList,
-        added: &mut PsqIndexList,
+        weights: *const i8,
+        lists: &mut RowLists,
+        take_back: bool,
     ) {
-        k32h3::append_changed_indices::<V>(perspective, ksq, &self.dirty_piece, removed, added);
+        let diff = &self.dirty_piece;
+        k32h3::list_changed_rows::<V>(perspective, ksq, diff, weights, lists, take_back);
     }
 
     #[inline(always)]
-    fn append_changed_threat_indices(
+    fn list_changed_threat_rows(
         &self,
         perspective: Color,
         ksq: Square,
-        removed: &mut ThreatIndexList,
-        added: &mut ThreatIndexList,
-        prefetch_base: *const i8,
-        prefetch_stride: usize,
+        weights: *const i8,
+        lists: &mut RowLists,
+        take_back: bool,
     ) {
-        full_threats::append_changed_indices(
-            perspective,
-            ksq,
-            &self.dirty_threats,
-            removed,
-            added,
-            prefetch_base,
-            prefetch_stride,
-        );
-        pp_3wide::append_changed_indices(
-            perspective,
-            ksq,
-            &self.dirty_pawn_pairs,
-            removed,
-            added,
-            prefetch_base,
-            prefetch_stride,
-        );
-    }
-
-    #[inline(always)]
-    fn append_changed_threat_indices_both(
-        &self,
-        white_ksq: Square,
-        black_ksq: Square,
-        removed: &mut [ThreatIndexList; COLOR_NB],
-        added: &mut [ThreatIndexList; COLOR_NB],
-        prefetch_base: *const i8,
-        prefetch_stride: usize,
-    ) {
-        let [white_removed, black_removed] = removed;
-        let [white_added, black_added] = added;
-        full_threats::append_changed_indices_both(
-            white_ksq,
-            black_ksq,
-            &self.dirty_threats,
-            white_removed,
-            white_added,
-            black_removed,
-            black_added,
-            prefetch_base,
-            prefetch_stride,
-        );
-        pp_3wide::append_changed_indices_both(
-            white_ksq,
-            black_ksq,
-            &self.dirty_pawn_pairs,
-            white_removed,
-            white_added,
-            black_removed,
-            black_added,
-            prefetch_base,
-            prefetch_stride,
-        );
+        let threats = &self.dirty_threats;
+        full_threats::list_changed_rows(perspective, ksq, threats, weights, lists, take_back);
+        let pairs = &self.dirty_pawn_pairs;
+        pp_3wide::list_changed_rows(perspective, ksq, pairs, weights, lists, take_back);
     }
 }
 
+/// The root's key in a stack, whatever its position: any but 0, which the
+/// accumulations not computed since the stack was reset have.
+pub(super) const ROOT_KEY: Key = 1;
+
 /// The result of the affine transformation of a position's input features
-/// for both perspectives, which of them are up to date, the state of the
-/// piece-square blocks before the move to the position, and what the move
-/// changed. The block state comes before the record, whose threat lists run
-/// to kilobytes, so that an update reads it with the record's first line
-/// (after them, Atomic's bench missed the first-level cache 0.4% more).
+/// for both perspectives, the keys of the positions they were computed for,
+/// the state of the piece-square blocks before the move to the position,
+/// and what the move changed. The block state comes before the record, whose
+/// threat lists run to kilobytes, so that an update reads it with the
+/// record's first line (after them, Atomic's bench missed the first-level
+/// cache 0.4% more).
 #[repr(C, align(64))]
 pub struct AccumulatorState<R: MoveRecord = Dirties> {
     pub accumulation: [[i16; L1]; COLOR_NB],
-    pub computed: [bool; COLOR_NB],
+    computed_key: [Key; COLOR_NB],
     pub block_before: k32h3::BlockState,
     pub record: R,
+}
+
+impl<R: MoveRecord> AccumulatorState<R> {
+    /// Whether the accumulation of `c` is that of the state's position. It
+    /// may date from an earlier visit: a position often comes back to the
+    /// same state, which nothing has used for another in between.
+    #[inline(always)]
+    pub fn computed(&self, c: Color) -> bool {
+        self.computed_key[c.idx()] == self.record.key()
+    }
+
+    #[inline(always)]
+    fn set_computed(&mut self, c: Color) {
+        self.computed_key[c.idx()] = self.record.key();
+    }
 }
 
 /// AccumulatorCaches provides per-thread accumulator caches, where each
@@ -371,11 +317,21 @@ impl AccumulatorCaches {
     }
 }
 
+impl AsMut<AccumulatorCaches> for AccumulatorCaches {
+    #[inline(always)]
+    fn as_mut(&mut self) -> &mut AccumulatorCaches {
+        self
+    }
+}
+
 /// The states of the positions along the line being searched, the root
 /// first.
 pub struct AccumulatorStack<R: MoveRecord = Dirties> {
     accumulators: [AccumulatorState<R>; MAX_STACK_SIZE],
     size: usize,
+    /// The rows of the update at hand: here, not on the program's stack,
+    /// every update finds them in the same lines of the cache.
+    lists: RowLists,
 }
 
 const MAX_STACK_SIZE: usize = MAX_PLY as usize + 1;
@@ -396,15 +352,13 @@ impl<R: MoveRecord> AccumulatorStack<R> {
         &self.accumulators[self.size - 1]
     }
 
-    #[inline(always)]
-    fn mut_latest(&mut self) -> &mut AccumulatorState<R> {
-        &mut self.accumulators[self.size - 1]
-    }
-
+    /// Empties the stack but for the root, and forgets every accumulation,
+    /// as the network may have changed.
     pub fn reset(&mut self) {
-        let root = &mut self.accumulators[0];
-        root.record.reset();
-        root.computed = [false; COLOR_NB];
+        for st in &mut self.accumulators {
+            st.computed_key = [0; COLOR_NB];
+        }
+        self.accumulators[0].record.reset();
         self.size = 1;
     }
 
@@ -414,7 +368,6 @@ impl<R: MoveRecord> AccumulatorStack<R> {
     pub fn push<V: crate::variant::Variant>(&mut self, pos: &Position<V>) -> &mut R::Dirties {
         debug_assert!(self.size < Self::MAX_SIZE);
         let st = &mut self.accumulators[self.size];
-        st.computed = [false; COLOR_NB];
         st.block_before = k32h3::block_state(pos);
         self.size += 1;
         st.record.push(pos)
@@ -436,8 +389,8 @@ impl<R: MoveRecord> AccumulatorStack<R> {
         let last_white = self.find_last_usable_accumulator(WHITE, pos);
         let last_black = self.find_last_usable_accumulator(BLACK, pos);
 
-        if self.accumulators[last_white].computed[WHITE.idx()]
-            && self.accumulators[last_black].computed[BLACK.idx()]
+        if self.accumulators[last_white].computed(WHITE)
+            && self.accumulators[last_black].computed(BLACK)
         {
             self.forward_update_incremental_both(pos, feature_transformer, last_white, last_black);
         } else {
@@ -454,7 +407,7 @@ impl<R: MoveRecord> AccumulatorStack<R> {
         cache: &mut AccumulatorCaches,
         last_usable_accum: usize,
     ) {
-        if self.accumulators[last_usable_accum].computed[perspective.idx()]
+        if self.accumulators[last_usable_accum].computed(perspective)
             || self.try_hybrid_update(
                 perspective,
                 pos,
@@ -474,8 +427,9 @@ impl<R: MoveRecord> AccumulatorStack<R> {
                 perspective,
                 feature_transformer,
                 pos,
-                self.mut_latest(),
+                &mut self.accumulators[self.size - 1],
                 cache,
+                &mut self.lists,
             );
             self.backward_update_incremental(
                 perspective,
@@ -517,10 +471,10 @@ impl<R: MoveRecord> AccumulatorStack<R> {
             return false;
         }
 
-        if !self.accumulators[idx - 1].computed[p] {
+        if !self.accumulators[idx - 1].computed(perspective) {
             let begin = self.find_last_usable_accumulator_from(perspective, old_block, idx - 1);
 
-            if !self.accumulators[begin].computed[p] {
+            if !self.accumulators[begin].computed(perspective) {
                 return false;
             }
 
@@ -543,8 +497,8 @@ impl<R: MoveRecord> AccumulatorStack<R> {
                 .undo_move_pieces(&mut pieces, &mut piece_bb);
         }
 
-        debug_assert!(self.accumulators[idx - 1].computed[p]);
-        debug_assert!(!self.accumulators[idx].computed[p]);
+        debug_assert!(self.accumulators[idx - 1].computed(perspective));
+        debug_assert!(!self.accumulators[idx].computed(perspective));
         #[cfg(test)]
         count_update(2);
 
@@ -566,105 +520,53 @@ impl<R: MoveRecord> AccumulatorStack<R> {
                 .expect("distinct blocks");
             (&mut old_blk[old_ksq.idx()][p], &mut new_blk[ksq.idx()][p])
         };
-        let old_psq_weights = feature_transformer.psq_weights(old_block).as_ptr();
-        let psq_weights = feature_transformer.psq_weights(psq_block).as_ptr();
-
-        // "Remove" means we need to remove them from the cache entry,
-        // "Add" means add them to the entry to get the accumulator we want
-        let mut old_remove = PsqIndexList::new();
-        let mut old_add = PsqIndexList::new();
-        let mut new_remove = PsqIndexList::new();
-        let mut new_add = PsqIndexList::new();
-
-        append_changed_psq_indices(
+        update_cache_entry(
+            old_entry,
             perspective,
             old_ksq,
-            &old_entry.pieces,
-            old_entry.piece_bb,
             &previous_pieces,
             previous_piece_bb,
-            &mut old_remove,
-            &mut old_add,
+            feature_transformer.psq_weights(old_block),
+            &mut self.lists,
         );
-        append_changed_psq_indices(
+        update_cache_entry(
+            new_entry,
             perspective,
             ksq,
-            &new_entry.pieces,
-            new_entry.piece_bb,
             &pieces,
             piece_bb,
-            &mut new_remove,
-            &mut new_add,
+            feature_transformer.psq_weights(psq_block),
+            &mut self.lists,
         );
 
-        let old_acc_mut = old_entry.accumulation.as_mut_ptr();
-        if !old_remove.is_empty() || !old_add.is_empty() {
-            for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-                // SAFETY: a tile of the accumulations, and rows of the lists.
-                unsafe {
-                    let mut acc = load_tile(j, old_acc_mut);
-                    apply_psq_features(j, &mut acc, &old_remove, &old_add, old_psq_weights);
-                    store_tile(j, old_acc_mut, &acc);
-                }
-            }
-
-            old_entry.pieces = previous_pieces;
-            old_entry.piece_bb = previous_piece_bb;
-        }
-
+        // Changing the threats and pp features of the old accumulator gives
+        // all the threats and pp weights that we need
         let (target, computed) = target_and_source(&mut self.accumulators, idx, idx - 1);
-
-        // also contain pp indices
-        let mut thr_removed = R::ChangedThreats::new();
-        let mut thr_added = R::ChangedThreats::new();
-        let threat_pp_base = feature_transformer.threat_and_pp_weights.0.as_ptr();
-        let pf_stride = DIMENSIONS;
-        target.record.append_changed_threat_indices(
+        let to_acc = &mut target.accumulation[p];
+        let lists = &mut self.lists;
+        lists.clear();
+        target.record.list_changed_threat_rows(
             perspective,
             ksq,
-            &mut thr_removed,
-            &mut thr_added,
-            threat_pp_base,
-            pf_stride,
+            feature_transformer.threat_and_pp_weights().as_ptr(),
+            lists,
+            false,
         );
-
-        let from_acc = computed.accumulation[p].as_ptr();
-        let to_acc = target.accumulation[p].as_mut_ptr();
-        let old_acc = old_entry.accumulation.as_ptr();
-        let new_acc = new_entry.accumulation.as_mut_ptr();
-
-        for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-            // SAFETY: a tile of the accumulations, and rows of the lists.
-            unsafe {
-                let mut acc = load_tile(j, new_acc);
-
-                apply_psq_features(j, &mut acc, &new_remove, &new_add, psq_weights);
-
-                store_tile(j, new_acc, &acc);
-
-                // adding the old accumulator adds (most of) the threats and pp
-                // weights that we need
-                apply::<1>(&mut acc, from_acc.add(j));
-                // But we have added a whole bunch of psq weights for the wrong
-                // king bucket or block which we need to remove by removing the
-                // cached psq accumulation for the old king position and block
-                apply::<-1>(&mut acc, old_acc.add(j));
-
-                apply_changed_features(
-                    &mut acc,
-                    thr_removed.as_slice(),
-                    thr_added.as_slice(),
-                    threat_pp_base.add(j),
-                );
-
-                store_tile(j, to_acc, &acc);
-            }
+        // SAFETY: two accumulations, and rows of the weights.
+        unsafe {
+            update_accumulator(
+                computed.accumulation[p].as_ptr(),
+                to_acc.as_mut_ptr(),
+                lists,
+            );
         }
 
-        new_entry.pieces = pieces;
-        new_entry.piece_bb = piece_bb;
+        // But it has a whole bunch of psq weights for the wrong king bucket
+        // or block, which we need to replace, with the help of the cached
+        // psq accumulations of both
+        exchange_psq(to_acc, &old_entry.accumulation, &new_entry.accumulation);
 
-        target.computed[p] = true;
+        target.set_computed(perspective);
 
         true
     }
@@ -693,7 +595,7 @@ impl<R: MoveRecord> AccumulatorStack<R> {
         // All traversed states must use the same block.
         for curr_idx in (1..=idx).rev() {
             let state = &self.accumulators[curr_idx];
-            if state.computed[perspective.idx()] {
+            if state.computed(perspective) {
                 return curr_idx;
             }
 
@@ -725,7 +627,7 @@ impl<R: MoveRecord> AccumulatorStack<R> {
             self.size,
         );
 
-        debug_assert!(self.latest().computed[perspective.idx()]);
+        debug_assert!(self.latest().computed(perspective));
     }
 
     fn forward_update_incremental_range<V: crate::variant::Variant>(
@@ -739,7 +641,7 @@ impl<R: MoveRecord> AccumulatorStack<R> {
     ) {
         debug_assert!(begin < self.accumulators.len());
         debug_assert!(end <= self.size);
-        debug_assert!(self.accumulators[begin].computed[perspective.idx()]);
+        debug_assert!(self.accumulators[begin].computed(perspective));
 
         for next in begin + 1..end {
             let (target, computed) = target_and_source(&mut self.accumulators, next, next - 1);
@@ -750,6 +652,7 @@ impl<R: MoveRecord> AccumulatorStack<R> {
                 psq_block,
                 target,
                 computed,
+                &mut self.lists,
             );
         }
     }
@@ -762,7 +665,7 @@ impl<R: MoveRecord> AccumulatorStack<R> {
         end: usize,
     ) {
         debug_assert!(end < self.size);
-        debug_assert!(self.latest().computed[perspective.idx()]);
+        debug_assert!(self.latest().computed(perspective));
 
         let ksq = pos.king_square(perspective);
         let psq_block = k32h3::block_of(pos, perspective);
@@ -776,10 +679,11 @@ impl<R: MoveRecord> AccumulatorStack<R> {
                 psq_block,
                 target,
                 computed,
+                &mut self.lists,
             );
         }
 
-        debug_assert!(self.accumulators[end].computed[perspective.idx()]);
+        debug_assert!(self.accumulators[end].computed(perspective));
     }
 
     fn forward_update_incremental_both<V: crate::variant::Variant>(
@@ -791,13 +695,11 @@ impl<R: MoveRecord> AccumulatorStack<R> {
     ) {
         debug_assert!(white_begin < self.size);
         debug_assert!(black_begin < self.size);
-        debug_assert!(self.accumulators[white_begin].computed[WHITE.idx()]);
-        debug_assert!(self.accumulators[black_begin].computed[BLACK.idx()]);
+        debug_assert!(self.accumulators[white_begin].computed(WHITE));
+        debug_assert!(self.accumulators[black_begin].computed(BLACK));
 
-        let white_ksq = pos.king_square(WHITE);
-        let black_ksq = pos.king_square(BLACK);
-        let white_block = k32h3::block_of(pos, WHITE);
-        let black_block = k32h3::block_of(pos, BLACK);
+        let ksq = [WHITE, BLACK].map(|c| pos.king_square(c));
+        let psq_block = [WHITE, BLACK].map(|c| k32h3::block_of(pos, c));
         let shared_begin = white_begin.max(black_begin);
 
         // Catch up the lagging perspective, then traverse the common suffix
@@ -807,10 +709,11 @@ impl<R: MoveRecord> AccumulatorStack<R> {
             update_accumulator_incremental::<true, V, R>(
                 WHITE,
                 feature_transformer,
-                white_ksq,
-                white_block,
+                ksq[WHITE.idx()],
+                psq_block[WHITE.idx()],
                 target,
                 computed,
+                &mut self.lists,
             );
         }
         for next in black_begin + 1..=shared_begin {
@@ -818,10 +721,11 @@ impl<R: MoveRecord> AccumulatorStack<R> {
             update_accumulator_incremental::<true, V, R>(
                 BLACK,
                 feature_transformer,
-                black_ksq,
-                black_block,
+                ksq[BLACK.idx()],
+                psq_block[BLACK.idx()],
                 target,
                 computed,
+                &mut self.lists,
             );
         }
 
@@ -829,17 +733,16 @@ impl<R: MoveRecord> AccumulatorStack<R> {
             let (target, computed) = target_and_source(&mut self.accumulators, next, next - 1);
             update_accumulator_incremental_both::<V, R>(
                 feature_transformer,
-                white_ksq,
-                black_ksq,
-                white_block,
-                black_block,
+                ksq,
+                psq_block,
                 target,
                 computed,
+                &mut self.lists,
             );
         }
 
-        debug_assert!(self.latest().computed[WHITE.idx()]);
-        debug_assert!(self.latest().computed[BLACK.idx()]);
+        debug_assert!(self.latest().computed(WHITE));
+        debug_assert!(self.latest().computed(BLACK));
     }
 }
 
@@ -897,66 +800,31 @@ impl<const H: u32> crate::nnue::Caches<Network<H>> for AccumulatorCaches {
 }
 
 // The accumulations are updated a tile at a time, the vectors of each kept
-// in registers while every weight row is applied to it. The functions on
+// in registers while every row of weights is applied to it. The functions on
 // tiles take the index `j` of the tile's first value, a multiple of
-// TILE_HEIGHT below DIMENSIONS, or pointers to the tile's first value in an
-// accumulation or a weight row of DIMENSIONS values; the index lists hold
-// indices of weight rows.
+// TILE_HEIGHT below DIMENSIONS, and pointers to accumulations or rows of
+// DIMENSIONS values.
 
 const _: () = assert!(DIMENSIONS.is_multiple_of(TILE_HEIGHT));
+const _: () = assert!(DIMENSIONS == RowLists::ROW_SIZE);
 
-pub(super) type Tile = [VecT; NUM_REGS];
+type Tile = [VecT; NUM_REGS];
 
 #[inline(always)]
-pub(super) unsafe fn load_tile(j: usize, data: *const i16) -> Tile {
+unsafe fn load_tile(j: usize, data: *const i16) -> Tile {
     std::array::from_fn(|k| unsafe { vec_load(data.add(j + k * LANES)) })
 }
 
 #[inline(always)]
-pub(super) unsafe fn store_tile(j: usize, dest: *mut i16, acc: &Tile) {
+unsafe fn store_tile(j: usize, dest: *mut i16, acc: &Tile) {
     for (k, &value) in acc.iter().enumerate() {
         unsafe { vec_store(dest.add(j + k * LANES), value) };
     }
 }
 
-/// Adds (SIGN 1) or subtracts (SIGN -1) the tile that `data` points at.
-#[inline(always)]
-pub(super) unsafe fn apply<const SIGN: i32>(acc: &mut Tile, data: *const i16) {
-    const { assert!(SIGN == 1 || SIGN == -1) };
-    for (k, acc) in acc.iter_mut().enumerate() {
-        let column = unsafe { vec_load(data.add(k * LANES)) };
-        *acc = if SIGN == 1 {
-            vec_add_16(*acc, column)
-        } else {
-            vec_sub_16(*acc, column)
-        };
-    }
-}
-
-// The tile loops below walk all changed weight rows together, one tile at a
-// time, and the hardware prefetcher doesn't keep up with that many rows:
-// prefetch the next tile of a row while its current tile is being added. On
-// a row's last tile this hits the next row, which is harmless since
-// prefetches never fault. Rows of only two tiles (AVX-512) get no lead time
-// from this and are faster without it, and so are AMD Zen 1/2, which only
-// get builds without pext (Stockfish's 9d24e938).
-#[cfg(use_pext)]
-#[inline(always)]
-fn prefetch_next_tile(data: *const i8) {
-    const CACHE_LINE_SIZE: usize = 64;
-    if DIMENSIONS / TILE_HEIGHT > 2 {
-        for k in (0..TILE_HEIGHT).step_by(CACHE_LINE_SIZE) {
-            crate::misc::prefetch(data.wrapping_add(TILE_HEIGHT + k));
-        }
-    }
-}
-
-#[cfg(all(use_sse2, not(use_pext)))]
-#[inline(always)]
-fn prefetch_next_tile(_: *const i8) {}
-
-/// Adds or subtracts the tile of a row of 8-bit weights that `column`
+/// Adds (SIGN 1) or subtracts (SIGN -1) the tile of a row that `column`
 /// points at.
+#[cfg(not(use_paired_widening_add))]
 #[inline(always)]
 unsafe fn apply_feature_single<const SIGN: i32>(acc: &mut Tile, column: *const i8) {
     const { assert!(SIGN == 1 || SIGN == -1) };
@@ -977,29 +845,16 @@ unsafe fn apply_feature_single<const SIGN: i32>(acc: &mut Tile, column: *const i
         }
     }
 
-    // A vector of weights widens into two of the accumulators': with paired
-    // widening, each byte goes to the high byte of its lane and an arithmetic
-    // shift brings it down with its sign; on plain SSE2, one compare gives
-    // the sign bytes for both halves.
+    // Plain SSE2: one compare gives the sign bytes for both halves
     #[cfg(use_sse2)]
     {
         const { assert!(NUM_REGS.is_multiple_of(2)) };
-        prefetch_next_tile(column);
-        let zero = vec_zero();
         unrolled::<{ NUM_REGS / 2 }>(|pair| {
             let k = 2 * pair;
             let weight = unsafe { vec_load(column.add(k * LANES).cast()) };
-            #[cfg(use_paired_widening_add)]
-            let (lo, hi) = (
-                vec_srai_16::<8>(vec_unpacklo_8(zero, weight)),
-                vec_srai_16::<8>(vec_unpackhi_8(zero, weight)),
-            );
-            #[cfg(not(use_paired_widening_add))]
-            let (lo, hi) = {
-                // Plain SSE2: one compare gives the sign bytes for both halves
-                let signs = unsafe { _mm_cmpgt_epi8(zero, weight) };
-                (vec_unpacklo_8(weight, signs), vec_unpackhi_8(weight, signs))
-            };
+            let signs = unsafe { _mm_cmpgt_epi8(vec_zero(), weight) };
+            let lo = vec_unpacklo_8(weight, signs);
+            let hi = vec_unpackhi_8(weight, signs);
             if SIGN == 1 {
                 acc[k] = vec_add_16(acc[k], lo);
                 acc[k + 1] = vec_add_16(acc[k + 1], hi);
@@ -1021,65 +876,128 @@ unsafe fn apply_feature_single<const SIGN: i32>(acc: &mut Tile, column: *const i
     }
 }
 
-/// Adds or subtracts the tiles of two rows of 8-bit weights at once: their
-/// bytes interleaved, each pair is summed into an i16 lane by maddubs
-/// against a vector of ones, which takes one shuffle per two rows instead of
-/// one per row.
+/// The signs of the rows `i` and `i + 1` of an update are at MAX_ROWS -
+/// removed + i, `removed` the number of rows to subtract, which come first.
+/// One byte for each, and both twice: then the load alone spreads them over
+/// a vector.
+#[cfg(use_paired_widening_add)]
+static ROW_SIGNS: Aligned<[i32; 2 * RowLists::MAX_ROWS + 1]> = {
+    let mut signs = [0; 2 * RowLists::MAX_ROWS + 1];
+    let mut n = 0;
+    while n < signs.len() {
+        signs[n] = if n + 1 < RowLists::MAX_ROWS {
+            -1
+        } else if n < RowLists::MAX_ROWS {
+            0x01FF_01FF
+        } else {
+            0x0101_0101
+        };
+        n += 1;
+    }
+    Aligned(signs)
+};
+
+/// Weights of zero, stored like all others: makes the number of rows even.
+#[cfg(use_paired_widening_add)]
+static ZERO_ROW: Aligned<[i8; DIMENSIONS]> = Aligned([WEIGHT_OFFSET; DIMENSIONS]);
+
+/// Adds two rows with their signs, one unpack and one maddubs for each half.
+/// maddubs wants one unsigned operand, so the weights are stored with an
+/// offset of 128.
 #[cfg(use_paired_widening_add)]
 #[inline(always)]
-pub(super) unsafe fn apply_feature_pair<const SIGN: i32>(
-    acc: &mut Tile,
-    data0: *const i8,
-    data1: *const i8,
-) {
-    const { assert!(SIGN == 1 || SIGN == -1) };
+unsafe fn apply_row_pair(acc: &mut Tile, row0: *const i8, row1: *const i8, signs: VecT) {
     const { assert!(NUM_REGS.is_multiple_of(2)) };
-    prefetch_next_tile(data0);
-    prefetch_next_tile(data1);
-    let ones = vec_set_8(1);
     unrolled::<{ NUM_REGS / 2 }>(|pair| {
         let k = 2 * pair;
         let (w0, w1) = unsafe {
             (
-                vec_load(data0.add(k * LANES).cast()),
-                vec_load(data1.add(k * LANES).cast()),
+                vec_load(row0.add(k * LANES).cast()),
+                vec_load(row1.add(k * LANES).cast()),
             )
         };
-        let lo = vec_maddubs_16(ones, vec_unpacklo_8(w0, w1));
-        let hi = vec_maddubs_16(ones, vec_unpackhi_8(w0, w1));
-        if SIGN == 1 {
-            acc[k] = vec_add_16(acc[k], lo);
-            acc[k + 1] = vec_add_16(acc[k + 1], hi);
-        } else {
-            acc[k] = vec_sub_16(acc[k], lo);
-            acc[k + 1] = vec_sub_16(acc[k + 1], hi);
-        }
+        acc[k] = vec_add_16(acc[k], vec_maddubs_16(vec_unpacklo_8(w0, w1), signs));
+        acc[k + 1] = vec_add_16(acc[k + 1], vec_maddubs_16(vec_unpackhi_8(w0, w1), signs));
     });
 }
 
-/// Adds the tile of the row `add` and subtracts that of the row `sub` in one
-/// maddubs per half: both rows are biased to u8, so that maddubs' unsigned
-/// operand is valid; the bias cancels, and |add - sub| <= 255 cannot
-/// saturate.
-#[cfg(use_paired_widening_add)]
+/// How many tiles ahead an update requests each row, 0 for none. The
+/// hardware prefetcher doesn't keep up with that many rows, so a tile to
+/// come of each of them can be requested meanwhile: the next one with AVX2,
+/// and with Apple's cores, whose cache lines hold a tile each, the one after
+/// it. Rows of only two tiles (AVX-512) get no lead time from prefetches and
+/// are faster without.
+const TILES_AHEAD: usize = if cfg!(use_avx2) && DIMENSIONS / TILE_HEIGHT > 2 {
+    1
+} else if cfg!(all(use_neon_dotprod, target_vendor = "apple")) {
+    2
+} else {
+    0
+};
+
+/// Requests the tile that comes TILES_AHEAD of the one at `column`.
 #[inline(always)]
-unsafe fn apply_feature_diff(acc: &mut Tile, add: *const i8, sub: *const i8) {
-    const { assert!(NUM_REGS.is_multiple_of(2)) };
-    prefetch_next_tile(add);
-    prefetch_next_tile(sub);
-    let bias = vec_set_8(-128);
-    let signs = vec_set_16(-255); // i8 pairs (+1, -1)
-    unrolled::<{ NUM_REGS / 2 }>(|pair| {
-        let k = 2 * pair;
-        let (ua, us) = unsafe {
-            (
-                vec_xor(vec_load(add.add(k * LANES).cast()), bias),
-                vec_xor(vec_load(sub.add(k * LANES).cast()), bias),
-            )
-        };
-        acc[k] = vec_add_16(acc[k], vec_maddubs_16(vec_unpacklo_8(ua, us), signs));
-        acc[k + 1] = vec_add_16(acc[k + 1], vec_maddubs_16(vec_unpackhi_8(ua, us), signs));
-    });
+fn prefetch_ahead(column: *const i8) {
+    const LINE: usize = if cfg!(target_vendor = "apple") {
+        128
+    } else {
+        64
+    };
+    for k in (0..TILE_HEIGHT).step_by(LINE) {
+        prefetch(column.wrapping_add(TILES_AHEAD * TILE_HEIGHT + k));
+    }
+}
+
+/// The rows of an update, with paired widening in pairs, with the signs of
+/// each pair and what takes back the offsets of all rows, else those to
+/// subtract and those to add.
+#[cfg(use_paired_widening_add)]
+type Rows<'a> = (&'a [[*const i8; 2]], &'a [[i32; 2]], VecT);
+#[cfg(not(use_paired_widening_add))]
+type Rows<'a> = (&'a [*const i8], &'a [*const i8]);
+
+/// Adds the rows to the tile `j`, and requests the tiles ahead if AHEAD.
+#[inline(always)]
+unsafe fn update_tile<const AHEAD: bool>(j: usize, from: *const i16, to: *mut i16, rows: Rows) {
+    // SAFETY: the tile lies in the accumulations and in every row.
+    unsafe {
+        let mut acc = load_tile(j, from);
+
+        #[cfg(use_paired_widening_add)]
+        {
+            let (pairs, signs, offset) = rows;
+            for value in &mut acc {
+                *value = vec_add_16(*value, offset);
+            }
+            for (&[row0, row1], signs) in pairs.iter().zip(signs) {
+                if AHEAD {
+                    prefetch_ahead(row0.add(j));
+                    prefetch_ahead(row1.add(j));
+                }
+                let signs = vec_broadcast_32(signs[0]);
+                apply_row_pair(&mut acc, row0.add(j), row1.add(j), signs);
+            }
+        }
+
+        #[cfg(not(use_paired_widening_add))]
+        {
+            let (removed, added) = rows;
+            for &row in removed {
+                if AHEAD {
+                    prefetch_ahead(row.add(j));
+                }
+                apply_feature_single::<-1>(&mut acc, row.add(j));
+            }
+            for &row in added {
+                if AHEAD {
+                    prefetch_ahead(row.add(j));
+                }
+                apply_feature_single::<1>(&mut acc, row.add(j));
+            }
+        }
+
+        store_tile(j, to, &acc);
+    }
 }
 
 /// Calls `f` for each of `0..N`, N at most 16, in a sequence of calls
@@ -1099,569 +1017,57 @@ fn unrolled<const N: usize>(mut f: impl FnMut(usize)) {
     calls!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
 }
 
-/// Adds (SIGN 1) or subtracts (SIGN -1) the tiles of the rows of
-/// `indices`, `weights` pointing at the tile of the weights' first row: the
-/// base already includes the tile's offset.
-#[inline(always)]
-pub(super) unsafe fn apply_features<const SIGN: i32>(
-    acc: &mut Tile,
-    indices: &[u16],
-    weights: *const i8,
-) {
-    const { assert!(SIGN == 1 || SIGN == -1) };
-    // SAFETY: the index is a feature's, whose row is in the weights.
-    let row = |index: u16| unsafe { weights.add(usize::from(index) * DIMENSIONS) };
-
+/// Writes the accumulation `from` with the rows listed subtracted and added
+/// to `to`, which may be the same one. All changes of accumulations go
+/// through this one function: its code is large, and there is nothing to
+/// gain from copies for the different kinds of updates, which would push
+/// each other and the rest of the search out of the instruction cache.
+///
+/// # Safety
+///
+/// `from` and `to` point at accumulations, and every row listed at
+/// `RowLists::ROW_SIZE` weights.
+#[inline(never)]
+pub(super) unsafe fn update_accumulator(from: *const i16, to: *mut i16, lists: &mut RowLists) {
     #[cfg(use_paired_widening_add)]
-    let indices = {
-        let (pairs, rest) = indices.as_chunks::<2>();
-        for &[first, second] in pairs {
-            unsafe { apply_feature_pair::<SIGN>(acc, row(first), row(second)) };
-        }
-        rest
+    let rows = {
+        let (removed, pairs) = lists.pairs(ZERO_ROW.0.as_ptr());
+        let signs = ROW_SIGNS.0[RowLists::MAX_ROWS - removed..]
+            .as_chunks::<2>()
+            .0;
+        // Takes back what the offsets of 128 of all rows add up to
+        let offset = 128 * (2 * removed as i32 - 2 * pairs.len() as i32);
+        (pairs, signs, vec_set_16(offset as i16))
     };
-    for &index in indices {
-        unsafe { apply_feature_single::<SIGN>(acc, row(index)) };
-    }
-}
-
-/// The piece-square rows of one sign: the indices of rows of a block's
-/// weights, or, for an incremental update, the addresses of the rows, found
-/// once for all the tiles.
-pub(super) trait PsqRows {
-    fn len(&self) -> usize;
-
-    /// The tile `j` of the `i`th row, `base` pointing at the tile of the
-    /// weights' first row.
-    ///
-    /// # Safety
-    ///
-    /// `i` is below `len()`, and the row's tile is in the weights.
-    unsafe fn row(&self, i: usize, base: *const i8, j: usize) -> *const i8;
-}
-
-impl PsqRows for [u16] {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        <[u16]>::len(self)
-    }
-
-    #[inline(always)]
-    unsafe fn row(&self, i: usize, base: *const i8, _j: usize) -> *const i8 {
-        unsafe { base.add(usize::from(*self.get_unchecked(i)) * DIMENSIONS) }
-    }
-}
-
-impl<const N: usize> PsqRows for [*const i8; N] {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        N
-    }
-
-    #[inline(always)]
-    unsafe fn row(&self, i: usize, _base: *const i8, j: usize) -> *const i8 {
-        unsafe { self.get_unchecked(i).add(j) }
-    }
-}
-
-/// Applies one sign's piece-square rows and threat and pawn-pair rows to
-/// the tile `j`, `psq_weights` and `thr_weights` pointing at the tiles of
-/// their weights' first rows. With paired widening, an odd row is held back
-/// and returned, so that it can be combined with the other sign's odd row.
-#[inline(always)]
-pub(super) unsafe fn apply_features_but_odd<const SIGN: i32, P: PsqRows + ?Sized>(
-    j: usize,
-    acc: &mut Tile,
-    psq: &P,
-    thr: &[u16],
-    psq_weights: *const i8,
-    thr_weights: *const i8,
-) -> Option<*const i8> {
-    // SAFETY: the rows' tiles are in their weights.
-    let psq_row = |i: usize| unsafe { psq.row(i, psq_weights, j) };
-    let psq_count = psq.len();
-
-    #[cfg(use_paired_widening_add)]
-    {
-        let thr_row = |index: u16| unsafe { thr_weights.add(usize::from(index) * DIMENSIONS) };
-        let mut thr = thr;
-        let mut i = 0;
-        while i + 1 < psq_count {
-            unsafe { apply_feature_pair::<SIGN>(acc, psq_row(i), psq_row(i + 1)) };
-            i += 2;
-        }
-
-        // Pair the odd psq row with the first threat/pp row of the same
-        // sign, if any.
-        if i < psq_count {
-            let Some((&first, rest)) = thr.split_first() else {
-                return Some(psq_row(i));
-            };
-            unsafe { apply_feature_pair::<SIGN>(acc, psq_row(i), thr_row(first)) };
-            thr = rest;
-        }
-
-        let mut odd = None;
-        if !thr.len().is_multiple_of(2)
-            && let Some((&last, rest)) = thr.split_last()
-        {
-            odd = Some(thr_row(last));
-            thr = rest;
-        }
-        unsafe { apply_features::<SIGN>(acc, thr, thr_weights) };
-        odd
-    }
-
     #[cfg(not(use_paired_widening_add))]
-    {
-        for i in 0..psq_count {
-            unsafe { apply_feature_single::<SIGN>(acc, psq_row(i)) };
-        }
-        unsafe { apply_features::<SIGN>(acc, thr, thr_weights) };
-        None
-    }
-}
+    let rows = lists.listed();
 
-/// Applies the rows that apply_features_but_odd held back: with paired
-/// widening, a removed row and an added one in one difference.
-#[inline(always)]
-pub(super) unsafe fn apply_odd_features(
-    acc: &mut Tile,
-    removed: Option<*const i8>,
-    added: Option<*const i8>,
-) {
-    #[cfg(use_paired_widening_add)]
-    if let (Some(removed), Some(added)) = (removed, added) {
-        unsafe { apply_feature_diff(acc, added, removed) };
-        return;
-    }
-    if let Some(removed) = removed {
-        unsafe { apply_feature_single::<-1>(acc, removed) };
-    }
-    if let Some(added) = added {
-        unsafe { apply_feature_single::<1>(acc, added) };
-    }
-}
-
-/// Removes the rows of `removed` and adds those of `added`, `weights`
-/// pointing at the tile of the weights' first row: with paired widening, an
-/// odd row of each goes with the other in one difference.
-#[inline(always)]
-pub(super) unsafe fn apply_changed_features(
-    acc: &mut Tile,
-    removed: &[u16],
-    added: &[u16],
-    weights: *const i8,
-) {
-    // No threat rows: their weights are never read. Index lists read no
-    // tile index.
-    let none = std::ptr::null();
-    unsafe {
-        let odd_removed = apply_features_but_odd::<-1, _>(0, acc, removed, &[], weights, none);
-        let odd_added = apply_features_but_odd::<1, _>(0, acc, added, &[], weights, none);
-        apply_odd_features(acc, odd_removed, odd_added);
-    }
-}
-
-/// Removes and adds the rows of piece-square features, from `psq_weights`,
-/// those of their block.
-#[inline(always)]
-unsafe fn apply_psq_features(
-    j: usize,
-    acc: &mut Tile,
-    removed: &PsqIndexList,
-    added: &PsqIndexList,
-    psq_weights: *const i8,
-) {
-    debug_assert!(
-        removed
-            .iter()
-            .chain(added.iter())
-            .all(|&i| usize::from(i) < PSQ_BLOCK_DIMENSIONS)
-    );
-    unsafe {
-        apply_changed_features(
-            acc,
-            removed.as_slice(),
-            added.as_slice(),
-            psq_weights.add(j),
-        );
-    }
-}
-
-/// Applies the rows of threat and pawn-pair features.
-#[inline(always)]
-unsafe fn apply_threat_features<const SIGN: i32>(
-    j: usize,
-    acc: &mut Tile,
-    list: &ThreatIndexList,
-    feature_transformer: &FeatureTransformer,
-) {
-    debug_assert!(
-        list.iter()
-            .all(|&i| usize::from(i) < THREAT_AND_PP_DIMENSIONS)
-    );
-    let weights = feature_transformer.threat_and_pp_weights.0.as_ptr();
-    unsafe { apply_features::<SIGN>(acc, list.as_slice(), weights.add(j)) };
-}
-
-#[cfg(use_paired_widening_add)]
-type WeightPair = (*const i8, *const i8);
-#[cfg(use_paired_widening_add)]
-type IndexPairs<'a> = &'a [[u16; 2]];
-
-/// Resolves one sign's piece-square and threat rows once before the tile loop:
-/// an optional first pair (two piece-square rows, or one piece-square row with
-/// the first threat row), the remaining threat rows in pairs, and any leftover
-/// odd row.
-#[cfg(use_paired_widening_add)]
-#[inline(always)]
-unsafe fn plan_paired_side<const N: usize>(
-    psq: [*const i8; N],
-    thr: &[u16],
-    thr_base: *const i8,
-) -> (Option<WeightPair>, &[[u16; 2]], Option<*const i8>) {
-    const { assert!(N <= 2) };
-    // SAFETY: every threat index is below THREAT_AND_PP_DIMENSIONS.
-    let thr_row = |index: u16| unsafe { thr_base.add(usize::from(index) * DIMENSIONS) };
-
-    let (first_pair, thr) = if N == 2 {
-        (Some((psq[0], psq[1])), thr)
-    } else if N == 1 {
-        let Some((&first, rest)) = thr.split_first() else {
-            return (None, &[], Some(psq[0]));
-        };
-        (Some((psq[0], thr_row(first))), rest)
+    // Behind the last tile lies another row, and lines of it in the cache
+    // would only be in the way.
+    let ahead = if TILES_AHEAD != 0 {
+        DIMENSIONS - TILES_AHEAD * TILE_HEIGHT
     } else {
-        (None, thr)
+        0
     };
-
-    let (pairs, rest) = thr.as_chunks::<2>();
-    let odd = rest.first().map(|&last| thr_row(last));
-    (first_pair, pairs, odd)
-}
-
-/// An incremental update of one perspective's accumulation by REMOVED
-/// piece-square rows removed and ADDED added, whose addresses are found
-/// once for all the tiles.
-#[allow(clippy::too_many_arguments)]
-fn apply_combined_counted<const REMOVED: usize, const ADDED: usize, T: ChangedThreats>(
-    feature_transformer: &FeatureTransformer,
-    from_acc: &[i16; DIMENSIONS],
-    to_acc: &mut [i16; DIMENSIONS],
-    psq_added: &PsqIndexList,
-    psq_removed: &PsqIndexList,
-    thr_added: &T,
-    thr_removed: &T,
-    psq_weights: &[i8],
-) {
-    const { assert!(REMOVED <= 2 && ADDED <= 2) };
-
-    let from = from_acc.as_ptr();
-    let to = to_acc.as_mut_ptr();
-    let psq_weights = psq_weights.as_ptr();
-    let thr_base = feature_transformer.threat_and_pp_weights.0.as_ptr();
-
-    // SAFETY: the index is a feature's, whose row is in the weights.
-    let row = |index: u16| unsafe { psq_weights.add(usize::from(index) * DIMENSIONS) };
-    let removed_weights: [*const i8; REMOVED] = std::array::from_fn(|i| row(psq_removed[i]));
-    let added_weights: [*const i8; ADDED] = std::array::from_fn(|i| row(psq_added[i]));
-
-    #[cfg(use_paired_widening_add)]
-    {
-        // SAFETY: all piece-square and threat row indices are in bounds.
-        let (rem_pair, rem_thr_pairs, rem_odd) =
-            unsafe { plan_paired_side(removed_weights, thr_removed.as_slice(), thr_base) };
-        let (add_pair, add_thr_pairs, add_odd) =
-            unsafe { plan_paired_side(added_weights, thr_added.as_slice(), thr_base) };
-
-        for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-            // SAFETY: a tile of the accumulations, and rows of the lists.
-            unsafe {
-                let mut acc = load_tile(j, from);
-                let thr_tile = thr_base.add(j);
-
-                if let Some((a, b)) = rem_pair {
-                    apply_feature_pair::<-1>(&mut acc, a.add(j), b.add(j));
-                }
-                for &[first, second] in rem_thr_pairs {
-                    apply_feature_pair::<-1>(
-                        &mut acc,
-                        thr_tile.add(usize::from(first) * DIMENSIONS),
-                        thr_tile.add(usize::from(second) * DIMENSIONS),
-                    );
-                }
-                if let Some((a, b)) = add_pair {
-                    apply_feature_pair::<1>(&mut acc, a.add(j), b.add(j));
-                }
-                for &[first, second] in add_thr_pairs {
-                    apply_feature_pair::<1>(
-                        &mut acc,
-                        thr_tile.add(usize::from(first) * DIMENSIONS),
-                        thr_tile.add(usize::from(second) * DIMENSIONS),
-                    );
-                }
-                apply_odd_features(
-                    &mut acc,
-                    rem_odd.map(|p| p.add(j)),
-                    add_odd.map(|p| p.add(j)),
-                );
-
-                store_tile(j, to, &acc);
-            }
-        }
+    for j in (0..ahead).step_by(TILE_HEIGHT) {
+        // SAFETY: a tile of the accumulations and of the rows.
+        unsafe { update_tile::<true>(j, from, to, rows) };
     }
-
-    #[cfg(not(use_paired_widening_add))]
-    {
-        let thr_removed = thr_removed.as_slice();
-        let thr_added = thr_added.as_slice();
-        for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-            // SAFETY: a tile of the accumulations, and rows of the lists.
-            unsafe {
-                let mut acc = load_tile(j, from);
-                let thr_tile = thr_base.add(j);
-
-                for &w in &removed_weights {
-                    apply_feature_single::<-1>(&mut acc, w.add(j));
-                }
-                apply_features::<-1>(&mut acc, thr_removed, thr_tile);
-                for &w in &added_weights {
-                    apply_feature_single::<1>(&mut acc, w.add(j));
-                }
-                apply_features::<1>(&mut acc, thr_added, thr_tile);
-
-                store_tile(j, to, &acc);
-            }
-        }
+    for j in (ahead..DIMENSIONS).step_by(TILE_HEIGHT) {
+        // SAFETY: as above.
+        unsafe { update_tile::<false>(j, from, to, rows) };
     }
 }
 
-/// Resolves one sign's variable-length piece-square and threat rows once
-/// before the tile loop, pairing consecutive piece-square rows, bridging any
-/// odd piece-square row with the first threat row, then pairing remaining
-/// threat rows.
-#[cfg(use_paired_widening_add)]
-#[inline(always)]
-unsafe fn plan_paired_slice<'a>(
-    psq: &'a [u16],
-    psq_base: *const i8,
-    thr: &'a [u16],
-    thr_base: *const i8,
-) -> (
-    IndexPairs<'a>,
-    Option<WeightPair>,
-    IndexPairs<'a>,
-    Option<*const i8>,
-) {
-    let (psq_pairs, psq_rest) = psq.as_chunks::<2>();
-    // SAFETY: callers check that every psq and threat index is in bounds.
-    let psq_row = |index: u16| unsafe { psq_base.add(usize::from(index) * DIMENSIONS) };
-    let thr_row = |index: u16| unsafe { thr_base.add(usize::from(index) * DIMENSIONS) };
-
-    let (bridge_pair, thr) = if let Some(&odd_psq) = psq_rest.first() {
-        let Some((&first_thr, rest)) = thr.split_first() else {
-            return (psq_pairs, None, &[], Some(psq_row(odd_psq)));
-        };
-        (Some((psq_row(odd_psq), thr_row(first_thr))), rest)
-    } else {
-        (None, thr)
-    };
-
-    let (thr_pairs, thr_rest) = thr.as_chunks::<2>();
-    let odd = thr_rest.first().map(|&last| thr_row(last));
-    (psq_pairs, bridge_pair, thr_pairs, odd)
-}
-
-/// An incremental update of one perspective's accumulation by any number of
-/// piece-square rows, as an Atomic capture removes up to ten.
-#[allow(clippy::too_many_arguments)]
-fn apply_combined_any<T: ChangedThreats>(
-    feature_transformer: &FeatureTransformer,
-    from_acc: &[i16; DIMENSIONS],
-    to_acc: &mut [i16; DIMENSIONS],
-    psq_added: &PsqIndexList,
-    psq_removed: &PsqIndexList,
-    thr_added: &T,
-    thr_removed: &T,
-    psq_weights: &[i8],
-) {
-    let from = from_acc.as_ptr();
-    let to = to_acc.as_mut_ptr();
-    let psq_base = psq_weights.as_ptr();
-    let thr_base = feature_transformer.threat_and_pp_weights.0.as_ptr();
-
-    #[cfg(use_paired_widening_add)]
-    {
-        // SAFETY: all piece-square and threat row indices are in bounds.
-        let (rem_psq_pairs, rem_bridge, rem_thr_pairs, rem_odd) = unsafe {
-            plan_paired_slice(
-                psq_removed.as_slice(),
-                psq_base,
-                thr_removed.as_slice(),
-                thr_base,
-            )
-        };
-        let (add_psq_pairs, add_bridge, add_thr_pairs, add_odd) = unsafe {
-            plan_paired_slice(
-                psq_added.as_slice(),
-                psq_base,
-                thr_added.as_slice(),
-                thr_base,
-            )
-        };
-
-        for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-            // SAFETY: a tile of the accumulations, and rows of the lists.
-            unsafe {
-                let mut acc = load_tile(j, from);
-                let psq_tile = psq_base.add(j);
-                let thr_tile = thr_base.add(j);
-
-                for &[first, second] in rem_psq_pairs {
-                    apply_feature_pair::<-1>(
-                        &mut acc,
-                        psq_tile.add(usize::from(first) * DIMENSIONS),
-                        psq_tile.add(usize::from(second) * DIMENSIONS),
-                    );
-                }
-                if let Some((a, b)) = rem_bridge {
-                    apply_feature_pair::<-1>(&mut acc, a.add(j), b.add(j));
-                }
-                for &[first, second] in rem_thr_pairs {
-                    apply_feature_pair::<-1>(
-                        &mut acc,
-                        thr_tile.add(usize::from(first) * DIMENSIONS),
-                        thr_tile.add(usize::from(second) * DIMENSIONS),
-                    );
-                }
-                for &[first, second] in add_psq_pairs {
-                    apply_feature_pair::<1>(
-                        &mut acc,
-                        psq_tile.add(usize::from(first) * DIMENSIONS),
-                        psq_tile.add(usize::from(second) * DIMENSIONS),
-                    );
-                }
-                if let Some((a, b)) = add_bridge {
-                    apply_feature_pair::<1>(&mut acc, a.add(j), b.add(j));
-                }
-                for &[first, second] in add_thr_pairs {
-                    apply_feature_pair::<1>(
-                        &mut acc,
-                        thr_tile.add(usize::from(first) * DIMENSIONS),
-                        thr_tile.add(usize::from(second) * DIMENSIONS),
-                    );
-                }
-                apply_odd_features(
-                    &mut acc,
-                    rem_odd.map(|p| p.add(j)),
-                    add_odd.map(|p| p.add(j)),
-                );
-
-                store_tile(j, to, &acc);
-            }
-        }
-    }
-
-    #[cfg(not(use_paired_widening_add))]
-    {
-        let psq_rem = psq_removed.as_slice();
-        let psq_add = psq_added.as_slice();
-        let thr_rem = thr_removed.as_slice();
-        let thr_add = thr_added.as_slice();
-        for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-            // SAFETY: a tile of the accumulations, and rows of the lists.
-            unsafe {
-                let mut acc = load_tile(j, from);
-                let psq_tile = psq_base.add(j);
-                let thr_tile = thr_base.add(j);
-
-                apply_features::<-1>(&mut acc, psq_rem, psq_tile);
-                apply_features::<-1>(&mut acc, thr_rem, thr_tile);
-                apply_features::<1>(&mut acc, psq_add, psq_tile);
-                apply_features::<1>(&mut acc, thr_add, thr_tile);
-
-                store_tile(j, to, &acc);
-            }
-        }
+/// acc += added - removed
+fn exchange_psq(acc: &mut [i16; L1], removed: &[i16; L1], added: &[i16; L1]) {
+    for ((acc, &removed), &added) in acc.iter_mut().zip(removed).zip(added) {
+        *acc = acc.wrapping_add(added).wrapping_sub(removed);
     }
 }
 
-/// An incremental update of one perspective's accumulation, which removes
-/// and adds one or two piece-square rows each (or (0, 1) / (1, 0) for a
-/// Crazyhouse drop), or, for Atomic, any number.
-#[allow(clippy::too_many_arguments)]
-fn apply_combined<V: crate::variant::Variant, T: ChangedThreats>(
-    feature_transformer: &FeatureTransformer,
-    from_acc: &[i16; DIMENSIONS],
-    to_acc: &mut [i16; DIMENSIONS],
-    psq_added: &PsqIndexList,
-    psq_removed: &PsqIndexList,
-    thr_added: &T,
-    thr_removed: &T,
-    psq_weights: &[i8],
-) {
-    debug_assert!(if V::ATOMIC {
-        true
-    } else if V::CRAZYHOUSE {
-        psq_removed.len() <= 2 && psq_added.len() <= 2
-    } else {
-        (psq_removed.len() == 1 || psq_removed.len() == 2)
-            && (psq_added.len() == 1 || psq_added.len() == 2)
-    });
-    debug_assert!(
-        psq_removed
-            .iter()
-            .chain(psq_added.iter())
-            .all(|&i| usize::from(i) < PSQ_BLOCK_DIMENSIONS)
-    );
-    debug_assert!(
-        thr_removed
-            .as_slice()
-            .iter()
-            .chain(thr_added.as_slice())
-            .all(|&i| usize::from(i) < THREAT_AND_PP_DIMENSIONS)
-    );
-
-    // Dispatch directly so each arm compiles to a direct call rather than an
-    // indirect function-pointer call.
-    macro_rules! dispatch {
-        ($f:path) => {
-            $f(
-                feature_transformer,
-                from_acc,
-                to_acc,
-                psq_added,
-                psq_removed,
-                thr_added,
-                thr_removed,
-                psq_weights,
-            )
-        };
-    }
-
-    if V::ATOMIC {
-        dispatch!(apply_combined_any::<T>);
-    } else if V::CRAZYHOUSE {
-        match (psq_removed.len(), psq_added.len()) {
-            (0, 1) => dispatch!(apply_combined_counted::<0, 1, T>),
-            (1, 0) => dispatch!(apply_combined_counted::<1, 0, T>),
-            (1, 1) => dispatch!(apply_combined_counted::<1, 1, T>),
-            (1, _) => dispatch!(apply_combined_counted::<1, 2, T>),
-            (_, 1) => dispatch!(apply_combined_counted::<2, 1, T>),
-            _ => dispatch!(apply_combined_counted::<2, 2, T>),
-        }
-    } else {
-        match (psq_removed.len(), psq_added.len()) {
-            (1, 1) => dispatch!(apply_combined_counted::<1, 1, T>),
-            (1, _) => dispatch!(apply_combined_counted::<1, 2, T>),
-            (_, 1) => dispatch!(apply_combined_counted::<2, 1, T>),
-            _ => dispatch!(apply_combined_counted::<2, 2, T>),
-        }
-    }
-}
-
-#[inline(always)]
+/// Updates one perspective from the state before the move, or from the one
+/// after it if not FORWARD.
 fn update_accumulator_incremental<
     const FORWARD: bool,
     V: crate::variant::Variant,
@@ -1673,130 +1079,91 @@ fn update_accumulator_incremental<
     psq_block: usize,
     target_state: &mut AccumulatorState<R>,
     computed: &AccumulatorState<R>,
+    lists: &mut RowLists,
 ) {
     let p = perspective.idx();
-    debug_assert!(computed.computed[p]);
-    debug_assert!(!target_state.computed[p]);
+    debug_assert!(computed.computed(perspective));
+    debug_assert!(!target_state.computed(perspective));
     #[cfg(test)]
     count_update(0);
-
-    // The size must be enough to contain the largest possible update.
-    // That might depend on the feature set and generally relies on the
-    // feature set's update cost calculation to be correct and never allow
-    // updates with more added/removed features than MaxActiveDimensions.
-    let mut psq_removed = PsqIndexList::new();
-    let mut psq_added = PsqIndexList::new();
-    let mut thr_removed = R::ChangedThreats::new();
-    let mut thr_added = R::ChangedThreats::new();
 
     let record = if FORWARD {
         &target_state.record
     } else {
         &computed.record
     };
+    let psq_weights = feature_transformer.psq_weights(psq_block).as_ptr();
+    let thr_weights = feature_transformer.threat_and_pp_weights().as_ptr();
 
-    // Used solely for prefetching
-    let threat_pp_base = feature_transformer.threat_and_pp_weights.0.as_ptr();
-    let pf_stride = DIMENSIONS;
+    lists.clear();
+    record.list_changed_psq_rows::<V>(perspective, ksq, psq_weights, lists, !FORWARD);
+    record.list_changed_threat_rows(perspective, ksq, thr_weights, lists, !FORWARD);
 
-    // Going backward, what the move added is removed.
-    let (psq_out, psq_in, thr_out, thr_in) = if FORWARD {
-        (
-            &mut psq_removed,
-            &mut psq_added,
-            &mut thr_removed,
-            &mut thr_added,
-        )
-    } else {
-        (
-            &mut psq_added,
-            &mut psq_removed,
-            &mut thr_added,
-            &mut thr_removed,
-        )
-    };
-    record.append_changed_threat_indices(
-        perspective,
-        ksq,
-        thr_out,
-        thr_in,
-        threat_pp_base,
-        pf_stride,
-    );
-    record.append_changed_psq_indices::<V>(perspective, ksq, psq_out, psq_in);
+    // SAFETY: two accumulations, and rows of the weights.
+    unsafe {
+        update_accumulator(
+            computed.accumulation[p].as_ptr(),
+            target_state.accumulation[p].as_mut_ptr(),
+            lists,
+        );
+    }
 
-    apply_combined::<V, R::ChangedThreats>(
-        feature_transformer,
-        &computed.accumulation[p],
-        &mut target_state.accumulation[p],
-        &psq_added,
-        &psq_removed,
-        &thr_added,
-        &thr_removed,
-        feature_transformer.psq_weights(psq_block),
-    );
-
-    target_state.computed[p] = true;
+    target_state.set_computed(perspective);
 }
 
-#[inline(always)]
+/// Updates both perspectives from the state before the move. First the side
+/// of the player who moved: most of the threats that change are those of
+/// their own pieces, and the first row of a block is the one for the side of
+/// the attacker.
 fn update_accumulator_incremental_both<V: crate::variant::Variant, R: MoveRecord>(
     feature_transformer: &FeatureTransformer,
-    white_ksq: Square,
-    black_ksq: Square,
-    white_block: usize,
-    black_block: usize,
+    ksq: [Square; COLOR_NB],
+    psq_block: [usize; COLOR_NB],
     target_state: &mut AccumulatorState<R>,
     computed: &AccumulatorState<R>,
+    lists: &mut RowLists,
 ) {
-    debug_assert!(computed.computed[WHITE.idx()]);
-    debug_assert!(computed.computed[BLACK.idx()]);
-    debug_assert!(!target_state.computed[WHITE.idx()]);
-    debug_assert!(!target_state.computed[BLACK.idx()]);
+    debug_assert!(computed.computed(WHITE));
+    debug_assert!(computed.computed(BLACK));
+    debug_assert!(!target_state.computed(WHITE));
+    debug_assert!(!target_state.computed(BLACK));
     #[cfg(test)]
     count_update(1);
 
-    let mut psq_removed = [PsqIndexList::new(); COLOR_NB];
-    let mut psq_added = [PsqIndexList::new(); COLOR_NB];
-    let mut thr_removed = [R::ChangedThreats::new(); COLOR_NB];
-    let mut thr_added = [R::ChangedThreats::new(); COLOR_NB];
+    let AccumulatorState {
+        accumulation,
+        record,
+        ..
+    } = target_state;
+    let mut update = |c: Color, lists: &mut RowLists| {
+        let psq_weights = feature_transformer.psq_weights(psq_block[c.idx()]).as_ptr();
+        record.list_changed_psq_rows::<V>(c, ksq[c.idx()], psq_weights, lists, false);
+        // SAFETY: two accumulations, and rows of the weights.
+        unsafe {
+            update_accumulator(
+                computed.accumulation[c.idx()].as_ptr(),
+                accumulation[c.idx()].as_mut_ptr(),
+                lists,
+            );
+        }
+    };
 
-    let threat_pp_base = feature_transformer.threat_and_pp_weights.0.as_ptr();
-    let pf_stride = DIMENSIONS;
+    let first = record.dirty_piece().pc.color();
+    let thr_weights = feature_transformer.threat_and_pp_weights().as_ptr();
+    lists.clear();
+    record.list_changed_threat_rows(first, ksq[first.idx()], thr_weights, lists, false);
+    let threats = lists.mark();
+    update(first, lists);
 
-    let record = &target_state.record;
-    record.append_changed_threat_indices_both(
-        white_ksq,
-        black_ksq,
-        &mut thr_removed,
-        &mut thr_added,
-        threat_pp_base,
-        pf_stride,
-    );
-    for (perspective, ksq) in [(WHITE, white_ksq), (BLACK, black_ksq)] {
-        let p = perspective.idx();
-        record.append_changed_psq_indices::<V>(
-            perspective,
-            ksq,
-            &mut psq_removed[p],
-            &mut psq_added[p],
-        );
-    }
+    // The same threats and pawn pairs as the other side sees them, and its
+    // own rows of the pieces
+    lists.restore(threats);
+    let half = |c: Color| ORIENT_TBL[ksq[c.idx()].idx()];
+    lists.turn(half(WHITE) == half(BLACK));
+    update(!first, lists);
 
-    for (p, psq_block) in [(WHITE.idx(), white_block), (BLACK.idx(), black_block)] {
-        apply_combined::<V, R::ChangedThreats>(
-            feature_transformer,
-            &computed.accumulation[p],
-            &mut target_state.accumulation[p],
-            &psq_added[p],
-            &psq_removed[p],
-            &thr_added[p],
-            &thr_removed[p],
-            feature_transformer.psq_weights(psq_block),
-        );
-    }
-
-    target_state.computed = [true; COLOR_NB];
+    target_state.set_computed(WHITE);
+    target_state.set_computed(BLACK);
 }
 
 /// The squares whose pieces differ between two boards.
@@ -1882,55 +1249,69 @@ fn get_changed_pieces_scalar(
     Bitboard(changed)
 }
 
-/// Appends the piece-square feature indices that differ between two
-/// boards, given the bitboards of the pieces on them before and after the
-/// change.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-pub(super) fn append_changed_psq_indices(
+/// Brings an entry of the cache up to date with a board, given the rows of
+/// weights of its block.
+fn update_cache_entry(
+    entry: &mut Entry,
     perspective: Color,
     ksq: Square,
-    old_pieces: &[Piece; SQUARE_NB],
-    old_bb: Bitboard,
-    new_pieces: &[Piece; SQUARE_NB],
-    new_bb: Bitboard,
-    removed: &mut PsqIndexList,
-    added: &mut PsqIndexList,
+    pieces: &[Piece; SQUARE_NB],
+    piece_bb: Bitboard,
+    weights: &[i8],
+    lists: &mut RowLists,
 ) {
-    let changed_bb = get_changed_pieces(old_pieces, new_pieces);
-    let removed_bb = changed_bb & old_bb;
-    let added_bb = changed_bb & new_bb;
+    let changed_bb = get_changed_pieces(&entry.pieces, pieces);
+    if changed_bb.is_empty() {
+        return;
+    }
+
+    let removed_bb = changed_bb & entry.piece_bb;
+    let added_bb = changed_bb & piece_bb;
+    lists.clear();
+    let mut push = |index: u16, add: bool| {
+        let row = RowLists::fetched_row(weights.as_ptr(), usize::from(index));
+        lists.push(row, add, true);
+    };
 
     #[cfg(use_avx512icl)]
-    k32h3::write_indices(
-        old_pieces,
-        new_pieces,
-        removed_bb,
-        added_bb,
-        perspective,
-        ksq,
-        removed,
-        added,
-    );
+    {
+        let mut removed = k32h3::IndexList::new();
+        let mut added = k32h3::IndexList::new();
+        k32h3::write_indices(
+            &entry.pieces,
+            pieces,
+            removed_bb,
+            added_bb,
+            perspective,
+            ksq,
+            &mut removed,
+            &mut added,
+        );
+        for &index in &removed {
+            push(index, false);
+        }
+        for &index in &added {
+            push(index, true);
+        }
+    }
     #[cfg(not(use_avx512icl))]
     {
         for sq in removed_bb {
-            removed.push(k32h3::make_index(
-                perspective,
-                sq,
-                old_pieces[sq.idx()],
-                ksq,
-            ));
+            let pc = entry.pieces[sq.idx()];
+            push(k32h3::make_index(perspective, sq, pc, ksq), false);
         }
         for sq in added_bb {
-            added.push(k32h3::make_index(
-                perspective,
-                sq,
-                new_pieces[sq.idx()],
-                ksq,
-            ));
+            let pc = pieces[sq.idx()];
+            push(k32h3::make_index(perspective, sq, pc, ksq), true);
         }
     }
+
+    let accumulation = entry.accumulation.as_mut_ptr();
+    // SAFETY: the entry's accumulation, and rows of the weights.
+    unsafe { update_accumulator(accumulation, accumulation, lists) };
+
+    entry.pieces = *pieces;
+    entry.piece_bb = piece_bb;
 }
 
 /// HalfKA data comes from the Finny table entry, while the threats are
@@ -1944,6 +1325,7 @@ fn update_accumulator_refresh_cache<V: crate::variant::Variant, R: MoveRecord>(
     pos: &Position<V>,
     accumulator: &mut AccumulatorState<R>,
     cache: &mut AccumulatorCaches,
+    lists: &mut RowLists,
 ) {
     let p = perspective.idx();
     #[cfg(test)]
@@ -1951,98 +1333,51 @@ fn update_accumulator_refresh_cache<V: crate::variant::Variant, R: MoveRecord>(
     let psq_block = k32h3::block_of(pos, perspective);
     let ksq = pos.king_square(perspective);
     let entry = &mut cache.entries[psq_block][ksq.idx()][p];
-    let psq_weights = feature_transformer.psq_weights(psq_block).as_ptr();
-    let mut removed = PsqIndexList::new();
-    let mut added = PsqIndexList::new();
+    let to_acc = &mut accumulator.accumulation[p];
+    let thr_weights = feature_transformer.threat_and_pp_weights().as_ptr();
 
-    append_changed_psq_indices(
+    update_cache_entry(
+        entry,
         perspective,
         ksq,
-        &entry.pieces,
-        entry.piece_bb,
         pos.piece_array(),
         pos.pieces(),
-        &mut removed,
-        &mut added,
+        feature_transformer.psq_weights(psq_block),
+        lists,
     );
 
-    entry.piece_bb = pos.pieces();
-    entry.pieces = *pos.piece_array();
+    lists.clear();
+    full_threats::list_active_rows(perspective, pos, thr_weights, lists);
+    if !V::ATOMIC {
+        pp_3wide::list_active_rows(perspective, pos, thr_weights, lists);
+    }
+    // SAFETY: two accumulations, and rows of the weights.
+    unsafe {
+        update_accumulator(entry.accumulation.as_ptr(), to_acc.as_mut_ptr(), lists);
+    }
 
-    let mut active = ThreatIndexList::new();
-    full_threats::append_active_indices(perspective, pos, &mut active);
-
-    // Atomic's pairs of the entry's pawns that the board's lack, and those
-    // of the board's that the entry's lack, in lists of their own: at most
-    // 96 each, the most pairs a board holds, but with the threats more than
-    // one list holds. An entry of the board's pawns is used as it is, and a
-    // board without pawns, which has no pairs, leaves its entry as it is.
-    let mut pairs_removed = ThreatIndexList::new();
-    let mut pairs_added = ThreatIndexList::new();
-    let mut pairs_changed = false;
-    let mut pair_acc: *mut i16 = std::ptr::null_mut();
-    if V::ATOMIC {
+    // A board without pawns has no pairs, and leaves its entry as it is.
+    if V::ATOMIC && pos.pieces_pt(PAWN).any() {
+        let entry = &mut cache.pairs[p][king_half(ksq)];
         let pawns = [pos.pieces_cpt(WHITE, PAWN), pos.pieces_cpt(BLACK, PAWN)];
-        if (pawns[0] | pawns[1]).any() {
-            let pair_entry = &mut cache.pairs[p][king_half(ksq)];
-            if pair_entry.pawns != pawns {
-                pp_3wide::append_changed_indices(
-                    perspective,
-                    ksq,
-                    &DirtyPawnPairs {
-                        before: pair_entry.pawns,
-                        after: pawns,
-                    },
-                    &mut pairs_removed,
-                    &mut pairs_added,
-                    feature_transformer.threat_and_pp_weights.0.as_ptr(),
-                    DIMENSIONS,
-                );
-                pair_entry.pawns = pawns;
-                pairs_changed = true;
-            }
-            pair_acc = pair_entry.accumulation.as_mut_ptr();
+        if entry.pawns != pawns {
+            let diff = DirtyPawnPairs {
+                before: entry.pawns,
+                after: pawns,
+            };
+            lists.clear();
+            pp_3wide::list_changed_rows(perspective, ksq, &diff, thr_weights, lists, false);
+            let accumulation = entry.accumulation.as_mut_ptr();
+            // SAFETY: the entry's accumulation, and rows of the weights.
+            unsafe { update_accumulator(accumulation, accumulation, lists) };
+            entry.pawns = pawns;
         }
-    } else {
-        pp_3wide::append_active_indices(perspective, pos, &mut active);
-    }
-
-    accumulator.computed[p] = true;
-
-    let entry_acc = entry.accumulation.as_mut_ptr();
-    let to_acc = accumulator.accumulation[p].as_mut_ptr();
-
-    for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-        // SAFETY: a tile of the accumulations, Atomic's pairs' entry's among
-        // them where it is used, and rows of the lists.
-        unsafe {
-            if V::ATOMIC && pairs_changed {
-                let mut acc = load_tile(j, pair_acc);
-
-                apply_changed_features(
-                    &mut acc,
-                    pairs_removed.as_slice(),
-                    pairs_added.as_slice(),
-                    feature_transformer.threat_and_pp_weights.0.as_ptr().add(j),
-                );
-
-                store_tile(j, pair_acc, &acc);
-            }
-
-            let mut acc = load_tile(j, entry_acc);
-
-            apply_psq_features(j, &mut acc, &removed, &added, psq_weights);
-
-            store_tile(j, entry_acc, &acc);
-
-            apply_threat_features::<1>(j, &mut acc, &active, feature_transformer);
-            if V::ATOMIC && !pair_acc.is_null() {
-                apply::<1>(&mut acc, pair_acc.add(j));
-            }
-
-            store_tile(j, to_acc, &acc);
+        for (value, &pairs) in to_acc.iter_mut().zip(&entry.accumulation) {
+            *value = value.wrapping_add(pairs);
         }
     }
+
+    accumulator.set_computed(perspective);
 }
 
 // How many times each way of updating ran on the thread, for the tests to
@@ -2070,60 +1405,34 @@ mod tests {
     use super::*;
     use crate::misc::Prng;
     use crate::movegen::{ALL, MoveList};
+    use crate::nnue::common::WEIGHT_OFFSET;
+    use crate::nnue::feature_transformer::{FileParameters, PACKUS_EPI16_ORDER, permute};
 
-    /// A network whose feature transformer has random biases and weights,
-    /// over their whole range, so that a feature missed or counted twice
-    /// shows in the accumulations.
-    fn random_network(rng: &mut Prng) -> LargePageBox<Network> {
+    /// A network whose feature transformer has random parameters, and these
+    /// as they lie in its file.
+    fn random_network(rng: &mut Prng) -> (LargePageBox<Network>, FileParameters) {
         let mut network = Network::zeroed();
-        let ft = &mut network.feature_transformer;
-        for values in ft.biases.0.chunks_mut(4) {
-            let bits = rng.rand64();
-            for (i, value) in values.iter_mut().enumerate() {
-                *value = (bits >> (16 * i)) as i16;
-            }
-        }
-        for values in ft
-            .weights
-            .0
-            .chunks_mut(8)
-            .chain(ft.threat_and_pp_weights.0.chunks_mut(8))
-        {
-            for (value, byte) in values.iter_mut().zip(rng.rand64().to_le_bytes()) {
-                *value = byte as i8;
-            }
-        }
-        network
+        let file = FileParameters::random(rng);
+        file.load(&mut network.feature_transformer);
+        (network, file)
     }
-
-    use crate::nnue::feature_transformer::in_accumulation_order;
 
     /// The accumulation of a perspective, summed anew from the biases and
     /// the weights of the active features.
-    fn summed(ft: &FeatureTransformer, pos: &Position, perspective: Color) -> [i16; L1] {
-        let mut accumulation = ft.biases.0;
+    fn summed(file: &FileParameters, pos: &Position, perspective: Color) -> [i16; L1] {
         let ksq = pos.king_square(perspective);
-        let psq_block = k32h3::block_of(pos, perspective);
-        for sq in pos.pieces() {
-            let index = k32h3::make_index(perspective, sq, pos.piece_on(sq), ksq);
-            let row =
-                in_accumulation_order(&ft.psq_weights(psq_block)[usize::from(index) * L1..][..L1]);
-            for (value, &weight) in accumulation.iter_mut().zip(&row) {
-                *value = value.wrapping_add(i16::from(weight));
-            }
-        }
+        let block = K32H3::block_offset(k32h3::block_of(pos, perspective));
+        let index = |sq| k32h3::make_index(perspective, sq, pos.piece_on(sq), ksq);
+        let psq: Vec<usize> = pos
+            .pieces()
+            .into_iter()
+            .map(|sq| block + usize::from(index(sq)))
+            .collect();
 
-        let mut active = ThreatIndexList::new();
+        let mut active = full_threats::IndexList::new();
         full_threats::append_active_indices(perspective, pos, &mut active);
         pp_3wide::append_active_indices(perspective, pos, &mut active);
-        for &index in &active {
-            let row =
-                in_accumulation_order(&ft.threat_and_pp_weights.0[usize::from(index) * L1..][..L1]);
-            for (value, &weight) in accumulation.iter_mut().zip(&row) {
-                *value = value.wrapping_add(i16::from(weight));
-            }
-        }
-        accumulation
+        file.sum(&psq, active.as_slice())
     }
 
     /// Middlegames, where king moves update by the hybrid path, endgames,
@@ -2163,7 +1472,7 @@ mod tests {
     #[test]
     fn incremental_updates_match_sums_from_scratch() {
         let mut rng = Prng::new(20261012);
-        let network = random_network(&mut rng);
+        let (network, file) = random_network(&mut rng);
         let ft = &network.feature_transformer;
         let mut caches = AccumulatorCaches::new(&network);
         let mut stack = <AccumulatorStack>::new();
@@ -2173,7 +1482,7 @@ mod tests {
             for perspective in [WHITE, BLACK] {
                 let accumulation = &stack.latest().accumulation[perspective.idx()];
                 assert!(
-                    *accumulation == summed(ft, pos, perspective),
+                    *accumulation == summed(&file, pos, perspective),
                     "the accumulation of {} in {}",
                     ["white", "black"][perspective.idx()],
                     pos.fen()
@@ -2212,10 +1521,48 @@ mod tests {
         }
     }
 
+    /// A position that comes back to a state of the stack still has its
+    /// accumulations there, unless they have been another's since, and none
+    /// is left after a reset, when the network may have changed.
+    #[test]
+    fn accumulations_last_until_another_position_or_a_reset() {
+        let (network, _) = random_network(&mut Prng::new(20261229));
+        let mut caches = AccumulatorCaches::new(&network);
+        let mut stack = <AccumulatorStack>::new();
+        let mut pos = <Position>::new();
+        let computed =
+            |stack: &AccumulatorStack| [WHITE, BLACK].map(|c| stack.latest().computed(c));
+
+        // Whether a move's state is computed before it is evaluated, if it is
+        let mut visit = |stack: &mut AccumulatorStack, uci: &str, evaluate: bool| {
+            let m = crate::uci::to_move(&pos, uci);
+            pos.do_move(m, pos.gives_check(m), stack.push(&pos));
+            let before = computed(stack);
+            if evaluate {
+                stack.evaluate(&pos, &network.feature_transformer, &mut caches);
+                assert_eq!(computed(stack), [true; 2], "{uci}");
+            }
+            pos.undo_move(m);
+            stack.pop();
+            before
+        };
+
+        assert_eq!(computed(&stack), [false; 2]);
+        assert_eq!(visit(&mut stack, "e2e4", true), [false; 2]);
+        assert_eq!(visit(&mut stack, "d2d4", false), [false; 2]);
+        assert_eq!(visit(&mut stack, "e2e4", false), [true; 2]);
+        assert_eq!(visit(&mut stack, "d2d4", true), [false; 2]);
+        assert_eq!(visit(&mut stack, "e2e4", false), [false; 2]);
+        assert_eq!(visit(&mut stack, "d2d4", false), [true; 2]);
+        stack.reset();
+        assert_eq!(computed(&stack), [false; 2]);
+        assert_eq!(visit(&mut stack, "d2d4", false), [false; 2]);
+    }
+
     #[test]
     fn heavy_pieces_taken_or_made_update_both_sides() {
         let mut rng = Prng::new(20261014);
-        let network = random_network(&mut rng);
+        let (network, file) = random_network(&mut rng);
         let ft = &network.feature_transformer;
         let mut caches = AccumulatorCaches::new(&network);
         let mut stack = <AccumulatorStack>::new();
@@ -2259,7 +1606,7 @@ mod tests {
                 for perspective in [WHITE, BLACK] {
                     let accumulation = &stack.latest().accumulation[perspective.idx()];
                     assert!(
-                        *accumulation == summed(ft, &pos, perspective),
+                        *accumulation == summed(&file, &pos, perspective),
                         "the accumulation of {} after {uci} in {}",
                         ["white", "black"][perspective.idx()],
                         pos.fen()
@@ -2272,7 +1619,7 @@ mod tests {
     #[test]
     fn delayed_hybrid_updates_handle_block_changes_and_castling() {
         let mut rng = Prng::new(20261211);
-        let network = random_network(&mut rng);
+        let (network, file) = random_network(&mut rng);
         let ft = &network.feature_transformer;
         let mut caches = AccumulatorCaches::new(&network);
         let mut stack = <AccumulatorStack>::new();
@@ -2308,7 +1655,7 @@ mod tests {
                         for perspective in [WHITE, BLACK] {
                             assert!(
                                 stack.latest().accumulation[perspective.idx()]
-                                    == summed(ft, &pos, perspective),
+                                    == summed(&file, &pos, perspective),
                                 "skip={skip} {} after {uci} in {}",
                                 ["white", "black"][perspective.idx()],
                                 pos.fen()
@@ -2320,7 +1667,7 @@ mod tests {
                 for perspective in [WHITE, BLACK] {
                     assert!(
                         stack.latest().accumulation[perspective.idx()]
-                            == summed(ft, &pos, perspective),
+                            == summed(&file, &pos, perspective),
                         "final skip={skip} {} in {}",
                         ["white", "black"][perspective.idx()],
                         pos.fen()
@@ -2345,132 +1692,62 @@ mod tests {
         }
     }
 
-    /// Rows applied by sign with an odd one held back, and the rows held
-    /// back then, add up as the rows applied one at a time do, for up to
-    /// three piece-square and threat rows of each sign, with weights over
-    /// their whole range: with paired widening, the held-back rows go in one
-    /// difference, whose bias must cancel without saturating.
+    /// An update adds and subtracts every row listed, for up to four rows of
+    /// each sign and for many, with weights over their whole range, whether
+    /// it writes its result over the accumulation it starts from or not.
     #[test]
-    fn rows_held_back_add_up_as_single_rows() {
-        const ROWS: u16 = 4;
-        fn weights(rng: &mut Prng) -> Vec<i8> {
-            (0..usize::from(ROWS) * DIMENSIONS)
-                .map(|i| match i % 5 {
-                    0 => i8::MIN,
-                    1 => i8::MAX,
-                    _ => rng.rand64() as i8,
-                })
-                .collect()
-        }
+    fn updates_add_up_the_rows_listed() {
+        const ROWS: usize = 8;
         let mut rng = Prng::new(20261107);
-        let psq_weights = weights(&mut rng);
-        let thr_weights = weights(&mut rng);
+        // The weights, and as they are in memory
+        let mut weights = vec![[0i8; DIMENSIONS]; ROWS];
+        for (i, weight) in weights.as_flattened_mut().iter_mut().enumerate() {
+            *weight = match i % 5 {
+                0 => i8::MIN,
+                1 => i8::MAX,
+                _ => rng.rand64() as i8,
+            };
+        }
+        let mut rows = weights.clone();
+        for weight in rows.as_flattened_mut() {
+            *weight ^= WEIGHT_OFFSET;
+        }
         let start: Vec<i16> = (0..DIMENSIONS).map(|_| rng.rand64() as i16).collect();
-        let first = |n: usize| (0..n as u16).collect::<Vec<u16>>();
-        let last = |n: usize| (0..n as u16).map(|i| ROWS - 1 - i).collect::<Vec<u16>>();
+        let mut order = vec![0i8; DIMENSIONS];
 
-        for counts in 0..4 * 4 * 4 * 4 {
-            let [pr, tr, pa, ta] = [0, 1, 2, 3].map(|k| (counts >> (2 * k)) & 3);
-            let (psq_removed, thr_removed) = (first(pr), first(tr));
-            let (psq_added, thr_added) = (last(pa), last(ta));
+        let small = (0..5).flat_map(|removed| (0..5).map(move |added| (removed, added)));
+        let large = [(0, 31), (32, 0), (47, 30), (320, 256), (511, 511)];
+        for (removed, added) in small.chain(large) {
+            let mut lists = RowLists::new();
             let mut expected = start.clone();
-            let mut held_back = start.clone();
-            let mut incremental = start.clone();
-            let mut changed = start.clone();
-            for j in (0..DIMENSIONS).step_by(TILE_HEIGHT) {
-                // SAFETY: tiles of the accumulations and of the weights'
-                // rows, which the lists index.
-                unsafe {
-                    let psq = psq_weights.as_ptr().add(j);
-                    let thr = thr_weights.as_ptr().add(j);
-                    let row = |base: *const i8, i: u16| base.add(usize::from(i) * DIMENSIONS);
-
-                    let mut acc = load_tile(j, expected.as_ptr());
-                    for (rows, base, sign) in [
-                        (&psq_removed, psq, -1),
-                        (&thr_removed, thr, -1),
-                        (&psq_added, psq, 1),
-                        (&thr_added, thr, 1),
-                    ] {
-                        for &i in rows {
-                            if sign == 1 {
-                                apply_feature_single::<1>(&mut acc, row(base, i));
-                            } else {
-                                apply_feature_single::<-1>(&mut acc, row(base, i));
-                            }
-                        }
-                    }
-                    store_tile(j, expected.as_mut_ptr(), &acc);
-
-                    let mut acc = load_tile(j, held_back.as_ptr());
-                    let removed = apply_features_but_odd::<-1, [u16]>(
-                        j,
-                        &mut acc,
-                        &psq_removed,
-                        &thr_removed,
-                        psq,
-                        thr,
-                    );
-                    let added = apply_features_but_odd::<1, [u16]>(
-                        j, &mut acc, &psq_added, &thr_added, psq, thr,
-                    );
-                    apply_odd_features(&mut acc, removed, added);
-                    store_tile(j, held_back.as_mut_ptr(), &acc);
-
-                    // An incremental update changes one or two piece-square
-                    // rows of each sign, whose addresses it finds once.
-                    if (1..=2).contains(&pr) && (1..=2).contains(&pa) {
-                        let base = psq_weights.as_ptr();
-                        let rows =
-                            |list: &[u16]| [row(base, list[0]), row(base, *list.last().unwrap())];
-                        let mut acc = load_tile(j, incremental.as_ptr());
-                        let removed = if pr == 1 {
-                            let rows: [*const i8; 1] = [rows(&psq_removed)[0]];
-                            apply_features_but_odd::<-1, _>(
-                                j,
-                                &mut acc,
-                                &rows,
-                                &thr_removed,
-                                psq,
-                                thr,
-                            )
+            for (count, add) in [(removed, false), (added, true)] {
+                for _ in 0..count {
+                    let index = (rng.rand64() % ROWS as u64) as usize;
+                    lists.push(rows[index].as_ptr(), add, true);
+                    // One that isn't valid leaves no trace.
+                    lists.push(std::ptr::null(), add, false);
+                    order.copy_from_slice(&weights[index]);
+                    permute(&mut order, &PACKUS_EPI16_ORDER);
+                    for (value, &weight) in expected.iter_mut().zip(&order) {
+                        *value = if add {
+                            value.wrapping_add(i16::from(weight))
                         } else {
-                            let rows = rows(&psq_removed);
-                            apply_features_but_odd::<-1, _>(
-                                j,
-                                &mut acc,
-                                &rows,
-                                &thr_removed,
-                                psq,
-                                thr,
-                            )
+                            value.wrapping_sub(i16::from(weight))
                         };
-                        let added = if pa == 1 {
-                            let rows: [*const i8; 1] = [rows(&psq_added)[0]];
-                            apply_features_but_odd::<1, _>(j, &mut acc, &rows, &thr_added, psq, thr)
-                        } else {
-                            let rows = rows(&psq_added);
-                            apply_features_but_odd::<1, _>(j, &mut acc, &rows, &thr_added, psq, thr)
-                        };
-                        apply_odd_features(&mut acc, removed, added);
-                        store_tile(j, incremental.as_mut_ptr(), &acc);
-                    }
-
-                    if tr == 0 && ta == 0 {
-                        let mut acc = load_tile(j, changed.as_ptr());
-                        apply_changed_features(&mut acc, &psq_removed, &psq_added, psq);
-                        store_tile(j, changed.as_mut_ptr(), &acc);
                     }
                 }
             }
-            let rows = format!("{pr} {tr} {pa} {ta}");
-            assert_eq!(held_back, expected, "{rows}");
-            if (1..=2).contains(&pr) && (1..=2).contains(&pa) {
-                assert_eq!(incremental, expected, "{rows}");
+
+            let mut apart = vec![0; DIMENSIONS];
+            let mut in_place = start.clone();
+            // SAFETY: accumulations, and rows of weights.
+            unsafe {
+                update_accumulator(start.as_ptr(), apart.as_mut_ptr(), &mut lists);
+                let accumulation = in_place.as_mut_ptr();
+                update_accumulator(accumulation, accumulation, &mut lists);
             }
-            if tr == 0 && ta == 0 {
-                assert_eq!(changed, expected, "{rows}");
-            }
+            assert_eq!(apart, expected, "{removed} rows removed, {added} added");
+            assert_eq!(in_place, expected, "{removed} rows removed, {added} added");
         }
     }
 }

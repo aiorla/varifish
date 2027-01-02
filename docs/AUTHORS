@@ -2,7 +2,8 @@
 # below as of the commit varifish follows (see Cargo.toml), are its authors
 # too, together with varifish's own contributors and, for its Atomic, the
 # authors of Atomic-Stockfish, from which that derives, and of
-# Fairy-Stockfish, whose rules and search its variants follow in part.
+# Fairy-Stockfish, whose rules and search its variants follow in part. The
+# way it picks moves is that of rsi-chess, a fork of Stockfish.
 
 # varifish's contributors
 aiorla
@@ -14,6 +15,10 @@ aiorla
 Belzedar94 (project lead)
 Fabian Fichter (ianfab)
 The Fairy-Stockfish contributors
+
+# rsi-chess (https://github.com/official-rsi/rsi-chess), from which the move
+# picker's keys and its AVX-512 scoring of quiet moves come
+Viren6
 
 # Founders of the Stockfish project and Fishtest infrastructure
 Tord Romstad (romstad)
@@ -33,6 +38,7 @@ Adarsh Das (Saphereye)
 Aditya (absimaldata)
 Adrian Ladoni (AdrianGHUB15)
 Adrian Petrescu (apetresc)
+Adwait Eklavya (awakedupex)
 Ahmed Kerimov (wcdbmv)
 Ajith Chandy Jose (ajithcj)
 AK-Khan02
@@ -89,6 +95,7 @@ CoderProandTester
 Cody Ho (aesrentai)
 Cole Munz (munzzyy)
 Con Kirby (ConKirby)
+Cooper Ross (cooper-ross)
 CSTENTOR
 Dale Weiler (graphitemaster)
 Dalton Hanaway (dhanaway)
@@ -102,6 +109,7 @@ David (dav1312)
 David Zar
 Daylen Yang (daylen)
 Deshawn Mohan-Smith (GoldenRare)
+Dexter Murphy (consciousdcom)
 Dieter Dobbelaere (ddobbelaere)
 DiscanX
 Dominik Schlösser (domschl)
@@ -143,6 +151,7 @@ Hiraoka Takuya (HiraokaTakuya)
 homoSapiensSapiens
 Hongzhi Cheng
 Ildar Popov (Godsdar)
+Imran Zakirov (Imranqsl212)
 IncognitoQuack
 Ivan Ivec (IIvec)
 Jack Yuan (JackYBT)
@@ -157,6 +166,7 @@ Jean Gauthier (OuaisBla)
 Jean-Francois Romang (jromang)
 Jekaa
 Jerry Donald Watson (jerrydonaldwatson)
+Jiqing Ma (jimaster)
 jjoshua2
 Joey (joeyhlu)
 Jonathan Buladas Dumale (SFisGOD)
@@ -260,6 +270,7 @@ Peter Schneider (pschneider1968)
 Peter Zsifkovits (CoffeeOne)
 Pieter te Brake (pieterteb)
 PikaCat
+pikammmmm
 Prahlad Gowtham (PrahladGowtham)
 Praveen Kumar Tummala (praveentml)
 Prokop Randáček (ProkopRandacek)
@@ -296,6 +307,7 @@ Shawn Varghese (xXH4CKST3RXx)
 Shawn Xu (xu-shawn)
 Shreeyans Dodda (ShreeyansD)
 Siad Daboul (Topologist)
+Snehank Labade (xSnehank)
 Stefan Geschwentner (locutus2)
 Stefano Cardanobile (Stefano80)
 Stefano Di Martino (StefanoD)

@@ -29,7 +29,8 @@ CARGO ?= cargo
 # Stockfish's builds name theirs without -march. The sets are those of
 # x86-64-v2, of x86-64-v3 without FMA, as Stockfish builds avx2 and bmi2
 # (where its compiler has FMA, it fuses multiply-adds, and varifish fuses
-# the same ones), of x86-64-v4, and of Ice Lake.
+# the same ones), alone and with the dot products that Intel's processors
+# without AVX-512 have since Alder Lake, of x86-64-v4, and of Ice Lake.
 X86_64_V2 = +cmpxchg16b,+popcnt,+sse3,+sse4.1,+sse4.2,+ssse3
 X86_64_V3 = $(X86_64_V2),+avx,+avx2,+bmi1,+bmi2,+f16c,+lzcnt,+movbe,+xsave
 X86_64_V4 = $(X86_64_V3),+avx512bw,+avx512cd,+avx512dq,+avx512f,+avx512vl,+fma
@@ -41,6 +42,7 @@ X86_64_GENERIC = -C target-cpu=x86-64 -C target-feature=
 FEATURES_x86-64-sse41-popcnt = $(X86_64_V2)
 FEATURES_x86-64-avx2 = $(X86_64_V3)
 FEATURES_x86-64-bmi2 = $(X86_64_V3)
+FEATURES_x86-64-avxvnni = $(X86_64_V3),+avxvnni
 FEATURES_x86-64-avx512 = $(X86_64_V4)
 FEATURES_x86-64-vnni512 = $(X86_64_V4),+avx512vnni
 FEATURES_x86-64-avx512icl = $(X86_64_ICL)
@@ -56,6 +58,9 @@ else ifeq ($(ARCH),x86-64-avx2)
 	RUSTFLAGS_ARCH = $(X86_64_GENERIC)$(FEATURES_$(ARCH))
 	PEXT = no
 else ifeq ($(ARCH),x86-64-bmi2)
+	RUSTFLAGS_ARCH = $(X86_64_GENERIC)$(FEATURES_$(ARCH))
+	PEXT = yes
+else ifeq ($(ARCH),x86-64-avxvnni)
 	RUSTFLAGS_ARCH = $(X86_64_GENERIC)$(FEATURES_$(ARCH))
 	PEXT = yes
 else ifeq ($(ARCH),x86-64-avx512)
@@ -75,7 +80,7 @@ else ifeq ($(ARCH),armv8-dotprod)
 	RUSTFLAGS_ARCH = -C target-cpu=generic -C target-feature=$(FEATURES_$(ARCH))
 else ifeq ($(ARCH),x86-64-universal)
 	UNIVERSAL_ARCHES = x86-64 x86-64-sse41-popcnt x86-64-avx2 x86-64-bmi2 \
-		x86-64-avx512 x86-64-vnni512 x86-64-avx512icl
+		x86-64-avxvnni x86-64-avx512 x86-64-vnni512 x86-64-avx512icl
 	RUSTFLAGS_ARCH = -C target-cpu=x86-64
 else ifeq ($(ARCH),arm64-universal)
 	UNIVERSAL_ARCHES = armv8 armv8-dotprod
@@ -122,8 +127,13 @@ TARGET_DIR = target/$(ARCH)
 HOST_TARGET = $(shell $(CARGO) -vV | sed -n 's/^host: //p')
 BUILD_TARGET = $(or $(TARGET),$(HOST_TARGET))
 CARGO_FEATURES = $(if $(FEATURES),--features $(FEATURES))
+# On x86-64 Linux Rust builds position-independent executables. Without that,
+# as Stockfish builds there, the lookup tables are indexed directly. The
+# program's address is then not randomized.
+RUSTFLAGS_ARCH += $(if $(findstring x86_64-unknown-linux,$(BUILD_TARGET)),-C relocation-model=static)
+RUSTFLAGS_BUILD = $(RUSTFLAGS_ARCH) $(PGO_FLAGS) $(LINK_FLAGS)
 BUILD_ENV = VARIFISH_PEXT="$(PEXT)" VARIFISH_EVALFILE="$(EVALFILE)"
-CARGO_BUILD = $(BUILD_ENV) RUSTFLAGS="$(RUSTFLAGS_ARCH)" $(CARGO) build --release --locked --target-dir $(TARGET_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
+CARGO_BUILD = $(BUILD_ENV) RUSTFLAGS="$(RUSTFLAGS_BUILD)" $(CARGO) build --release --locked --target-dir $(TARGET_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
 RELEASE_DIR = $(TARGET_DIR)/$(BUILD_TARGET)/release
 
 .PHONY: build bolt pgo net chess-net atomic-net 3check-net crazyhouse-net antichess-net clean help
@@ -151,8 +161,7 @@ UNIVERSAL_FEATURES = $(foreach a,$(UNIVERSAL_ARCHES),VARIFISH_FEATURES_$(subst -
 UNIVERSAL_LINK = $(UNIVERSAL_FEATURES) $(UNIVERSAL_RUSTC) --edition=2024 --crate-name varifish \
 	--crate-type bin src/universal.rs -C opt-level=3 -C panic=abort -C lto=fat \
 	-C codegen-units=1 -C strip=debuginfo --target $(BUILD_TARGET) \
-	$(RUSTFLAGS_ARCH) $(UNIVERSAL_LINK_FLAGS) $(UNIVERSAL_EXTERNS) -o $(UNIVERSAL_OUT)
-UNIVERSAL_OUT = $(TARGET_DIR)/$(BIN)
+	$(RUSTFLAGS_BUILD) $(UNIVERSAL_EXTERNS) -o $(TARGET_DIR)/$(BIN)
 
 .PHONY: $(addprefix universal-lib-,$(UNIVERSAL_ARCHES))
 build: $(addprefix universal-lib-,$(UNIVERSAL_ARCHES))
@@ -172,27 +181,22 @@ universal-arches:
 
 # One ARCH's library for a universal build, in UNIVERSAL_DIR/ARCH
 universal-lib:
-	+VARIFISH_PEXT="$(PEXT)" RUSTFLAGS="$(RUSTFLAGS_ARCH) -C metadata=$(ARCH)" \
+	+VARIFISH_PEXT="$(PEXT)" RUSTFLAGS="$(RUSTFLAGS_BUILD) -C metadata=$(ARCH)" \
 		$(CARGO) build --release --locked --lib --target-dir $(UNIVERSAL_DIR)/$(ARCH) \
 		--target $(BUILD_TARGET)
 
-# `make bolt` builds a Linux binary as `make build` does, then has BOLT lay
-# its code out by a profile of the variants' benches: chess's bench, Atomic's
-# bench 16 1 17, and Three-check's, Crazyhouse's and Antichess's benches,
-# each on its network, which `make net` downloads into nets/. It needs
-# llvm-bolt and merge-fdata, named as LLVM 20's bolt package names them. RUN_PREFIX runs the profiled binary under
-# another program, as Intel's SDE runs one whose instructions the machine
-# lacks, as in Stockfish's profile-build. A universal build's benches run
-# with VARIFISH_ARCH set to each of BOLT_ARCHES, the builds whose code BOLT
-# lays out by them: by default all of them, each skipped where the processor
-# (or RUN_PREFIX) lacks its instructions. Any build left out keeps the code
-# LLVM laid out.
-LLVM_BOLT ?= llvm-bolt-20
-MERGE_FDATA ?= merge-fdata-20
-BOLT_DIR = target/$(ARCH)-bolt
-BOLT_FLAGS = -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions \
-	-split-all-cold -split-eh -dyno-stats -icf=all -use-gnu-stack
-BOLT_ARCHES ?= $(UNIVERSAL_ARCHES)
+# `make pgo` builds as `make build` does, but has LLVM optimize by a profile of
+# the variants' benches: chess's bench, Atomic's bench 16 1 17, and
+# Three-check's, Crazyhouse's and Antichess's benches, each on its network,
+# which `make net` downloads into nets/. It needs llvm-profdata of rustc's own
+# LLVM, which `rustup component add llvm-tools` installs. RUN_PREFIX runs the
+# profiled binary under another program, as Intel's SDE runs one whose
+# instructions the machine lacks, as in Stockfish's profile-build. A universal
+# build's benches run with VARIFISH_ARCH set to each of PROFILE_ARCHES, by
+# default all it holds, each skipped where the processor (or RUN_PREFIX) lacks
+# its instructions: its library is then built without a profile, for one that
+# counts nothing would have LLVM take all of its code for cold.
+PROFILE_ARCHES ?= $(UNIVERSAL_ARCHES)
 
 # The benches of one profiled run: $(1) the binary, $(2) the log directory,
 # $(3) the ARCH for VARIFISH_ARCH (or empty), $(4) extra env vars (or empty).
@@ -213,57 +217,54 @@ define PROFILE_BENCHES
 		| $(call PROFILE_RUN,$(1),$(2),$(3),$(4)) > $(2)/$(if $(3),$(3)-)antichess.txt 2>&1
 
 endef
+# All of them: $(1) the binary, $(2) the log directory, $(3) extra env vars.
+PROFILE_ALL = $(if $(UNIVERSAL_ARCHES),$(foreach a,$(PROFILE_ARCHES),$(call PROFILE_BENCHES,$(1),$(2),$(a),$(3))),$(call PROFILE_BENCHES,$(1),$(2),,$(3)))
 
-# BOLT reads the linker's relocations, which a build of its own keeps.
-ifndef UNIVERSAL_ARCHES
-bolt: TARGET_DIR = target/$(ARCH)-relocs
-bolt: RUSTFLAGS_ARCH += -C link-arg=-Wl,--emit-relocs
-bolt: BOLT_INPUT = $(RELEASE_DIR)/$(BIN)
-bolt: net
-	$(CARGO_BUILD)
-else
-bolt: BOLT_INPUT = $(TARGET_DIR)/relocs/$(BIN)
-bolt: UNIVERSAL_OUT = $(TARGET_DIR)/relocs/$(BIN)
-bolt: UNIVERSAL_LINK_FLAGS = -C link-arg=-Wl,--emit-relocs
-bolt: net $(addprefix universal-lib-,$(UNIVERSAL_ARCHES))
-	mkdir -p $(TARGET_DIR)/relocs
-	+$(UNIVERSAL_LINK)
-endif
-	rm -rf $(BOLT_DIR)
-	mkdir -p $(BOLT_DIR)
-	$(LLVM_BOLT) $(BOLT_INPUT) -instrument -o $(BOLT_DIR)/instrumented \
-		--instrumentation-file=$(CURDIR)/$(BOLT_DIR)/profile.fdata \
-		--instrumentation-file-append-pid > $(BOLT_DIR)/instrument.log
-	$(if $(UNIVERSAL_ARCHES),$(foreach a,$(BOLT_ARCHES),$(call PROFILE_BENCHES,$(BOLT_DIR)/instrumented,$(BOLT_DIR),$(a),)),$(call PROFILE_BENCHES,$(BOLT_DIR)/instrumented,$(BOLT_DIR),,))
-	$(MERGE_FDATA) $(BOLT_DIR)/profile.fdata.*.fdata > $(BOLT_DIR)/merged.fdata 2> $(BOLT_DIR)/merge.log
-	$(LLVM_BOLT) $(BOLT_INPUT) -o "$(EXE)" \
-		-data=$(BOLT_DIR)/merged.fdata $(BOLT_FLAGS) > $(BOLT_DIR)/optimize.log
-
-# `make pgo` builds a single-ARCH binary with LLVM profile-guided optimization
-# from the same five variants' benches that `make bolt` runs. Needs the
-# toolchain's `llvm-tools` component (`rustup component add llvm-tools`) so
-# `llvm-profdata` matches rustc's LLVM version.
+# The steps of a profile-guided build, each a make of its own that names the
+# step: `generate` builds the binary that writes the profile and `use` the one
+# that LLVM optimizes by it. On x86-64, LLVM peeling the first iterations off
+# the loops that the profile finds short costs more than the rest gains, as
+# GCC's peeling costs Stockfish.
 RUSTC ?= rustc
 HOST_EXE_SUFFIX = $(if $(findstring windows,$(HOST_TARGET)),.exe)
 LLVM_PROFDATA ?= $(shell $(RUSTC) --print sysroot)/lib/rustlib/$(HOST_TARGET)/bin/llvm-profdata$(HOST_EXE_SUFFIX)
 PGO_DIR = target/$(ARCH)-pgo
-PGO_GEN_DIR = target/$(ARCH)-pgo-gen
-PGO_USE_DIR = target/$(ARCH)-pgo-use
+PGO_FLAGS_generate = -C profile-generate=$(PGO_DIR)
+PGO_FLAGS_use = $(if $(wildcard $(PGO_DIR)/$(if $(UNIVERSAL_DIR),$(ARCH)-)chess.txt),-C profile-use=$(PGO_DIR)/merged.profdata) \
+	$(if $(findstring x86_64,$(BUILD_TARGET)),-C llvm-args=-unroll-allow-peeling=false)
+PGO_FLAGS = $(PGO_FLAGS_$(PGO_STEP))
 
 pgo: net
-ifdef UNIVERSAL_ARCHES
-	$(error 'make pgo' only supports single-ARCH builds, not '$(ARCH)')
-endif
 	@test -x "$(LLVM_PROFDATA)" || { echo "llvm-profdata not found at $(LLVM_PROFDATA); install with: rustup component add llvm-tools" >&2; exit 1; }
 	rm -rf $(PGO_DIR)
 	mkdir -p $(PGO_DIR)
-	$(BUILD_ENV) RUSTFLAGS="$(RUSTFLAGS_ARCH) -C profile-generate=$(CURDIR)/$(PGO_DIR)" \
-		$(CARGO) build --release --locked --target-dir $(PGO_GEN_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
-	$(call PROFILE_BENCHES,$(PGO_GEN_DIR)/$(BUILD_TARGET)/release/$(BIN),$(PGO_DIR),,LLVM_PROFILE_FILE=$(CURDIR)/$(PGO_DIR)/%p-%m.profraw)
+	+$(MAKE) build PGO_STEP=generate PGO_DIR=$(PGO_DIR) TARGET_DIR=$(PGO_DIR)-gen EXE=$(PGO_DIR)/$(BIN)
+	$(call PROFILE_ALL,$(PGO_DIR)/$(BIN),$(PGO_DIR),LLVM_PROFILE_FILE=$(PGO_DIR)/%p-%m.profraw)
 	"$(LLVM_PROFDATA)" merge -o $(PGO_DIR)/merged.profdata $(PGO_DIR)/*.profraw
-	$(BUILD_ENV) RUSTFLAGS="$(RUSTFLAGS_ARCH) -C profile-use=$(CURDIR)/$(PGO_DIR)/merged.profdata" \
-		$(CARGO) build --release --locked --target-dir $(PGO_USE_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
-	cp $(PGO_USE_DIR)/$(BUILD_TARGET)/release/$(BIN) "$(EXE)"
+	+$(MAKE) build PGO_STEP=use PGO_DIR=$(PGO_DIR) TARGET_DIR=$(PGO_DIR)-use
+
+# `make bolt` has BOLT lay out the code of `make build`'s Linux binary by a
+# profile of the same benches. It needs llvm-bolt and merge-fdata, named as
+# LLVM 20's bolt package names them, and the linker's relocations, which the
+# binary then keeps. The builds of a universal binary whose benches do not run
+# keep the code LLVM laid out.
+LLVM_BOLT ?= llvm-bolt-20
+MERGE_FDATA ?= merge-fdata-20
+BOLT_DIR = target/$(ARCH)-bolt
+BOLT_FLAGS = -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions \
+	-split-all-cold -split-eh -dyno-stats -icf=all -use-gnu-stack
+
+bolt: net
+	rm -rf $(BOLT_DIR)
+	mkdir -p $(BOLT_DIR)
+	+$(MAKE) build TARGET_DIR=target/$(ARCH)-relocs EXE=$(BOLT_DIR)/$(BIN) LINK_FLAGS="-C link-arg=-Wl,--emit-relocs"
+	$(LLVM_BOLT) $(BOLT_DIR)/$(BIN) -instrument -o $(BOLT_DIR)/instrumented \
+		--instrumentation-file=$(CURDIR)/$(BOLT_DIR)/profile.fdata \
+		--instrumentation-file-append-pid > $(BOLT_DIR)/instrument.log
+	$(call PROFILE_ALL,$(BOLT_DIR)/instrumented,$(BOLT_DIR),)
+	$(MERGE_FDATA) $(BOLT_DIR)/profile.fdata.*.fdata > $(BOLT_DIR)/merged.fdata 2> $(BOLT_DIR)/merge.log
+	$(LLVM_BOLT) $(BOLT_DIR)/$(BIN) -o "$(EXE)" \
+		-data=$(BOLT_DIR)/merged.fdata $(BOLT_FLAGS) > $(BOLT_DIR)/optimize.log
 
 # Each request checks the cached file too. NETWORKS_URL can point at a mirror.
 net: chess-net atomic-net 3check-net crazyhouse-net antichess-net
@@ -278,14 +279,15 @@ help:
 	@echo "make net: download every variant's network into nets/, chess's included"
 	@echo "make build ARCH=<arch>, where <arch> is one of:"
 	@echo "  native (the default), x86-64, x86-64-sse41-popcnt, x86-64-avx2,"
-	@echo "  x86-64-bmi2, x86-64-avx512, x86-64-vnni512, x86-64-avx512icl,"
-	@echo "  apple-silicon, armv8, armv8-dotprod, wasm32, wasm32-relaxed-simd,"
+	@echo "  x86-64-bmi2, x86-64-avxvnni, x86-64-avx512, x86-64-vnni512,"
+	@echo "  x86-64-avx512icl, apple-silicon, armv8, armv8-dotprod, wasm32,"
+	@echo "  wasm32-relaxed-simd,"
 	@echo "  x86-64-universal or arm64-universal (one binary that runs the fastest"
 	@echo "  of the x86-64 or the ARMv8 builds the processor has)"
-	@echo "make bolt ARCH=<arch>: on Linux, the build laid out by BOLT from a profile"
-	@echo "  of the variants' benches (needs LLVM's bolt; RUN_PREFIX runs the profile)"
-	@echo "make pgo ARCH=<arch>: single-ARCH build with LLVM PGO from a profile of"
-	@echo "  the variants' benches (needs rustup's llvm-tools component)"
+	@echo "make pgo ARCH=<arch>: the build optimized by a profile of the variants'"
+	@echo "  benches (needs rustup's llvm-tools component; RUN_PREFIX runs them)"
+	@echo "make bolt ARCH=<arch>: on Linux, the build laid out by BOLT from such a"
+	@echo "  profile instead (needs LLVM's bolt)"
 	@echo "make chess-net, atomic-net, 3check-net, crazyhouse-net or antichess-net:"
 	@echo "  download that variant's network into nets/"
 	@echo "EVALFILE=<network> embeds a network, whose variant the engine starts in"

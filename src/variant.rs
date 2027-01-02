@@ -9,7 +9,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::memory::LargePageBox;
-use crate::movegen::{GenType, Moves};
+use crate::movegen::{GenType, MoveSink};
 use crate::nnue::eval_file::{EvalFile, NetworkFile, Networks, UseNnue};
 use crate::nnue::{Accumulators, Caches};
 use crate::position::{Position, Prefetcher};
@@ -173,13 +173,15 @@ pub trait Variant: Copy + Default + fmt::Debug + Eq + Send + Sync + 'static {
     fn trace(networks: &Networks, pos: &Position<Self>, use_nnue: UseNnue) -> String;
 
     /// Appends the legal moves of kind `T` to `moves`.
-    fn generate<const T: GenType>(pos: &Position<Self>, moves: &mut Moves);
+    fn generate<const T: GenType>(pos: &Position<Self>, moves: &mut impl MoveSink);
 
     /// Tests whether a move, possibly corrupt as moves from the transposition
     /// table can be, is legal.
     fn legal(pos: &Position<Self>, m: Move) -> bool;
 
-    /// Tests whether a legal move gives check.
+    /// Tests whether a legal move gives check, in a position that has its
+    /// check information, as the search's do once their moves are generated
+    /// or tested.
     fn gives_check(pos: &Position<Self>, m: Move) -> bool;
 
     /// Plays a legal move; `gives_check` tells whether it gives check.
@@ -332,7 +334,7 @@ impl Variant for Chess {
     }
 
     #[inline(always)]
-    fn generate<const T: GenType>(pos: &Position<Chess>, moves: &mut Moves) {
+    fn generate<const T: GenType>(pos: &Position<Chess>, moves: &mut impl MoveSink) {
         crate::movegen::generate::<T, Chess>(pos, moves);
     }
 
@@ -411,7 +413,7 @@ impl Variant for Atomic {
     }
 
     #[inline(always)]
-    fn generate<const T: GenType>(pos: &Position<Atomic>, moves: &mut Moves) {
+    fn generate<const T: GenType>(pos: &Position<Atomic>, moves: &mut impl MoveSink) {
         pos.atomic_generate::<T>(moves);
     }
 
@@ -524,7 +526,7 @@ impl Variant for ThreeCheck {
     }
 
     #[inline(always)]
-    fn generate<const T: GenType>(pos: &Position<ThreeCheck>, moves: &mut Moves) {
+    fn generate<const T: GenType>(pos: &Position<ThreeCheck>, moves: &mut impl MoveSink) {
         pos.three_check_generate::<T>(moves);
     }
 
@@ -571,7 +573,7 @@ impl Variant for Crazyhouse {
     type Dirties = Dirties;
     type Network = crate::nnue::crazyhouse::CrazyhouseNetwork;
     type Accumulators = crate::nnue::accumulator::AccumulatorStack;
-    type Caches = crate::nnue::accumulator::AccumulatorCaches;
+    type Caches = crate::nnue::crazyhouse::CrazyhouseCaches;
 
     #[inline(always)]
     fn hand_count(extra: &Self::StateExtra, c: Color, pt: PieceType) -> u8 {
@@ -653,16 +655,16 @@ impl Variant for Crazyhouse {
     }
 
     fn new_caches(networks: &Networks) -> LargePageBox<Self::Caches> {
-        let mut caches = Self::Caches::empty();
+        let mut caches = Self::Caches::new(None);
         Self::clear_caches(&mut caches, networks);
         caches
     }
 
     fn clear_caches(caches: &mut Self::Caches, networks: &Networks) {
         if let Some(network) = networks.crazyhouse.network() {
-            Caches::clear(caches, network);
+            caches.clear(network);
         } else if let Some(chess) = networks.chess.network() {
-            caches.clear(chess);
+            caches.accumulators.clear(chess);
         }
     }
 
@@ -687,7 +689,7 @@ impl Variant for Crazyhouse {
     }
 
     #[inline(always)]
-    fn generate<const T: GenType>(pos: &Position<Crazyhouse>, moves: &mut Moves) {
+    fn generate<const T: GenType>(pos: &Position<Crazyhouse>, moves: &mut impl MoveSink) {
         pos.crazyhouse_generate::<T>(moves);
     }
 
@@ -766,7 +768,7 @@ impl Variant for Antichess {
     }
 
     #[inline(always)]
-    fn generate<const T: GenType>(pos: &Position<Antichess>, moves: &mut Moves) {
+    fn generate<const T: GenType>(pos: &Position<Antichess>, moves: &mut impl MoveSink) {
         pos.antichess_generate::<T>(moves);
     }
 
